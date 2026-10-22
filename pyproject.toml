@@ -1,0 +1,29 @@
+[project]
+name = "photo-picker"
+version = "1.0.0"
+description = "Local photo culler: the best frame of each burst, no blinks, a varied set of keepers."
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    # mediapipe wants opencv-contrib-python, pyiqa opencv-python-headless, facexlib (via pyiqa) opencv-python.
+    # All three install the same cv2 module, so all three are listed under one bound.
+    "opencv-python<5", "opencv-python-headless<5", "opencv-contrib-python<5",
+    "mediapipe", "numpy", "pillow", "pillow-heif", "rawpy",
+    "torch", "torchvision", "transformers>=5", "accelerate", "sentencepiece", "protobuf", "bitsandbytes",
+    "pyiqa", "scikit-learn", "scikit-image", "lightgbm",
+    "openai-clip",
+    "setuptools<81",  # openai-clip (FGAesQ's CLIP) imports pkg_resources, which setuptools 81 removed
+]
+
+[tool.uv]
+package = false  # a folder of scripts, not an installable package
+environments = ["sys_platform == 'win32'", "sys_platform == 'linux'"]
+
+# PyTorch built for CUDA 13, which needs NVIDIA driver 580+. For an older driver, change cu130 to cu128 in the url.
+[tool.uv.sources]
+torch = { index = "pytorch" }
+torchvision = { index = "pytorch" }
+
+[[tool.uv.index]]
+name = "pytorch"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true

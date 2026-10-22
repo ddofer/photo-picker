@@ -1,0 +1,6 @@
+__pycache__/
+*.pkl
+.remember/
+.claude/settings.local.json
+deep-research-report.md
+.venv/

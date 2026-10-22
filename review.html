@@ -1,0 +1,125 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Picker review</title>
+<style>
+ :root{--bg:#111;--card:#1b1b1b;--fg:#ddd;--dim:#888;--hi:#fff;--acc:#f5b400;--bad:#e5484d;--ring:#4b8cf5}
+ *{box-sizing:border-box}
+ body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font:13px/1.45 system-ui,sans-serif}
+ header{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:baseline;margin-bottom:12px}
+ h1{font-size:15px;margin:0;color:var(--hi)} .dim{color:var(--dim)}
+ .chips button{background:#222;color:var(--fg);border:1px solid #333;border-radius:12px;padding:2px 10px;margin:0 4px 4px 0;cursor:pointer}
+ .chips button.on{background:var(--ring);border-color:var(--ring);color:#fff}
+ h2{font-size:13px;color:var(--dim);font-weight:600;margin:24px 0 8px}
+ .g{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:14px}
+ .c{background:var(--card);border-radius:8px;padding:6px;outline:2px solid transparent;cursor:pointer}
+ .c.f{outline-color:var(--ring)} .c.rej{opacity:.35}
+ .c>img{width:100%;aspect-ratio:3/2;object-fit:contain;background:#000;border-radius:5px;display:block}
+ .alts{display:flex;gap:4px;margin-top:4px;overflow-x:auto}
+ .alts img{height:44px;border-radius:3px;opacity:.6;border:2px solid transparent}
+ .alts img.hero{opacity:1;border-color:var(--acc)}
+ .meta{padding:4px 2px 0} .cap{color:var(--hi)}
+ .stars{color:var(--acc);letter-spacing:1px} .flag{display:inline-block;background:#3a1d1f;color:#ff9b9e;border-radius:4px;padding:0 5px;margin-right:4px;font-size:11px}
+ .tag{display:inline-block;background:#252525;border-radius:4px;padding:0 5px;margin-right:4px;font-size:11px;color:var(--dim)}
+ #lb{position:fixed;inset:0;background:rgba(0,0,0,.94);display:none;flex-direction:column;align-items:center;justify-content:center;padding:12px}
+ #lb.on{display:flex} #lb img{max-width:100%;max-height:calc(100vh - 90px);object-fit:contain}
+ #lb .meta{max-width:900px;text-align:center}
+ kbd{background:#222;border:1px solid #333;border-radius:3px;padding:0 4px;font-size:11px}
+ #toast{position:fixed;bottom:12px;right:12px;background:var(--bad);color:#fff;padding:6px 10px;border-radius:6px;display:none}
+</style>
+<header>
+ <h1 id="title">Picker</h1><span class="dim" id="sub"></span>
+ <span class="dim"><kbd>←→</kbd> move <kbd>↑↓</kbd> alternates <kbd>H</kbd> make hero <kbd>1-5</kbd> stars <kbd>X</kbd> reject <kbd>0</kbd> clear <kbd>Space</kbd> full view</span>
+</header>
+<div class="chips" id="chips"></div>
+<h2>Picks</h2><div class="g" id="picks"></div>
+<h2>Near misses <span class="dim">(H promotes)</span></h2><div class="g" id="misses"></div>
+<div id="lb"><img id="lbimg"><div class="meta" id="lbmeta"></div></div>
+<div id="toast"></div>
+<script>
+let S, genre = 'all', cards = [], cur = 0, alt = {};  // alt[scene] = index into that scene's frames being viewed
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const frames = sc => S.photos.map((p, i) => ({...p, id: i})).filter(p => p.scene === sc)
+  .sort((a, b) => (!!b.pick - !!a.pick) || (b.final - a.final));
+const stars = n => n > 0 ? '★'.repeat(n) + '☆'.repeat(5 - n) : n === -1 ? '<span class="flag">rejected</span>' : '';
+
+function info(p) {
+  const f = (p.flags || []).map(x => `<span class="flag">${esc(x)}</span>`).join('');
+  const t = [p.genre, p.taste != null ? 'taste top ' + Math.max(1, Math.round(p.taste)) + '%' : '', p.n_scene > 1 ? p.n_scene + ' frames' : '']
+    .filter(Boolean).map(x => `<span class="tag">${esc(x)}</span>`).join('');
+  return `<div class="stars">${stars(p.stars || 0)}</div>${f}${t}` +
+    (p.caption ? `<div class="cap">${esc(p.caption)}</div>` : '') + `<div class="dim">${esc(p.path.split(/[\\/]/).pop())}</div>`;
+}
+
+function render() {
+  const scenes = [...new Set(S.photos.map(p => p.scene))];
+  const heroes = scenes.map(sc => frames(sc)[0]);
+  const counts = {};
+  heroes.forEach(h => counts[h.genre] = (counts[h.genre] || 0) + 1);
+  $('chips').innerHTML = ['all', ...Object.keys(counts).sort()].map(g =>
+    `<button class="${g === genre ? 'on' : ''}" data-g="${g}">${g} ${g === 'all' ? heroes.length : counts[g]}</button>`).join('');
+  const show = heroes.filter(h => genre === 'all' || h.genre === genre);
+  const picks = show.filter(h => h.pick).sort((a, b) => a.rank - b.rank), misses = show.filter(h => !h.pick);
+  cards = [...picks, ...misses];
+  const card = (h, k) => {
+    const fr = frames(h.scene), v = fr[Math.min(alt[h.scene] || 0, fr.length - 1)];
+    return `<div class="c ${k === cur ? 'f' : ''} ${v.stars === -1 ? 'rej' : ''}" data-k="${k}">
+      <img loading="lazy" src="/thumb/${v.id}">
+      ${fr.length > 1 ? `<div class="alts">${fr.map(p => `<img loading="lazy" class="${p.pick ? 'hero' : ''}" src="/thumb/${p.id}" data-a="${p.id}">`).join('')}</div>` : ''}
+      <div class="meta">${h.pick ? '<b>#' + h.rank + '</b> ' : ''}${info(v)}</div></div>`;
+  };
+  $('picks').innerHTML = picks.map((h, k) => card(h, k)).join('');
+  $('misses').innerHTML = misses.map((h, k) => card(h, k + picks.length)).join('');
+  $('title').textContent = `${picks.length} picks`;
+  $('sub').textContent = `${S.n_total} photos → ${S.n_scenes} scenes · ${S.folder}`;
+  if ($('lb').classList.contains('on')) lightbox();
+}
+
+function viewed() {
+  const h = cards[cur]; if (!h) return null;
+  const fr = frames(h.scene); return fr[Math.min(alt[h.scene] || 0, fr.length - 1)];
+}
+function lightbox() {
+  const v = viewed(); if (!v) return;
+  $('lbimg').src = '/full/' + v.id;
+  const fr = frames(v.scene);
+  $('lbmeta').innerHTML = (fr.length > 1 ? `<span class="dim">frame ${(alt[v.scene] || 0) + 1}/${fr.length}${v.pick ? ' (hero)' : ''}</span> ` : '') + info(v);
+}
+async function post(url, body) {
+  try {
+    const r = await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+    if (!r.ok) throw r.status;
+    S = await r.json(); render();
+  } catch (e) { const t = $('toast'); t.textContent = 'Not saved: run  uv run picker.py --review <folder>'; t.style.display = 'block'; setTimeout(() => t.style.display = 'none', 3000); }
+}
+
+document.addEventListener('click', e => {
+  const g = e.target.dataset.g; if (g) { genre = g; cur = 0; return render(); }
+  const c = e.target.closest('.c'); if (!c) return;
+  cur = +c.dataset.k;
+  const a = e.target.dataset.a;
+  if (a != null) { const sc = S.photos[a].scene; alt[sc] = frames(sc).findIndex(p => p.id == a); }
+  else if (e.target.tagName === 'IMG') { $('lb').classList.add('on'); }
+  render();
+});
+$('lb').addEventListener('click', () => $('lb').classList.remove('on'));
+document.addEventListener('keydown', e => {
+  const v = viewed(); if (!v) return;
+  const k = e.key.toLowerCase(), n = frames(v.scene).length;
+  if (k === 'arrowright') cur = Math.min(cur + 1, cards.length - 1);
+  else if (k === 'arrowleft') cur = Math.max(cur - 1, 0);
+  else if (k === 'arrowdown') alt[v.scene] = ((alt[v.scene] || 0) + 1) % n;
+  else if (k === 'arrowup') alt[v.scene] = ((alt[v.scene] || 0) - 1 + n) % n;
+  else if (k === ' ' || k === 'enter') $('lb').classList.toggle('on');
+  else if (k === 'escape') $('lb').classList.remove('on');
+  else if (k === 'h') { alt[v.scene] = 0; return post('/api/hero', {id: v.id}); }
+  else if (k === 'x') return post('/api/rate', {id: v.id, stars: v.stars === -1 ? 0 : -1});
+  else if ('012345'.includes(k) && k.length === 1) return post('/api/rate', {id: v.id, stars: +k});
+  else return;
+  e.preventDefault(); render();
+  document.querySelector('.c.f')?.scrollIntoView({block: 'nearest'});
+});
+fetch('/api/state').then(r => r.json()).then(s => { S = s; render(); })
+  .catch(() => document.body.innerHTML = '<p>Open this page with <code>uv run picker.py --review &lt;folder&gt;</code>.</p>');
+</script>

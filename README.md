@@ -16,8 +16,19 @@ runs on your own GPU: no uploads, no accounts. Your originals stay where they ar
 - **Captions** the picks and gives you a review page for swapping frames and adding stars.
 - **Optional Claude pass** from contact sheets, at about 90 tokens a photo.
 
-505 photos take about 5.6 minutes on an RTX 4080. The story behind it, with numbers and the things that
-didn't work: [blog post](docs/blog-post.md).
+A 464-photo convention day takes about 5 minutes on an RTX 4080. The story behind it, with numbers and the
+things that didn't work: [blog post](docs/blog-post.md).
+
+## See it
+
+The top 15 picks from a convention day, with the captions it wrote:
+
+![The top 15 picks, captioned](docs/img/picks.jpg)
+
+Which frame of a burst it keeps (yellow). A flagged frame says what it saw ("awkward", "dark subject"); the
+rest just scored lower:
+
+![Three bursts: the kept frame and the flagged ones](docs/img/bursts.jpg)
 
 ## What you get
 
@@ -73,7 +84,7 @@ uv run picker.py "D:\Photos\Some shoot" --no-tag-originals
 
 The first run downloads the models (~28 GB, with progress bars) and saves a 4-bit copy of the VLM; after that
 they load in seconds. The log walks through each stage, then the output folder opens (on Windows) and it asks
-whether you want the review page. On an RTX 4080 a 234-photo day then takes about 3.4 minutes.
+whether you want the review page. On an RTX 4080 a 234-photo day then takes about 3 minutes.
 
 ## Use
 
@@ -86,7 +97,7 @@ whether you want the review page. On an RTX 4080 a 234-photo day then takes abou
 | `--no-vlm` | | Much faster; no captions or yes/no questions. |
 | `--vlm-images N` | 800 | How many photos the VLM judges (~0.25 s each), each scene's best first; the rest still compete, on score alone. |
 | `--blur X` | 0.04 | Focus gate. Lower keeps softer frames, `0` turns it off. Long exposures and ICM are never gated. |
-| `--scene-sim X` | 0.90 | How alike two frames must be (SigLIP cosine) to count as one scene. |
+| `--scene-sim X` | 0.90 | How alike two frames must be (0–1, SigLIP similarity) to count as one scene. |
 | `--no-tag-originals` | | Write nothing to the originals; that run's review page and Claude pass won't either. |
 | `--review` | | Reopen a run's review page (with the same `--out`, if you used one). |
 | `--demo` | | Self-check, no GPU or models needed. |
@@ -180,7 +191,7 @@ flowchart LR
   D --> E[Scenes: ≤ 30 s apart<br>and cosine ≥ 0.90]
   E --> F[Score + taste model]
   F --> G[Qwen3-VL yes/no questions<br>on each scene's best frames]
-  G --> H[Diverse top-K<br>MMR + per-outing quotas]
+  G --> H[A varied top-K<br>each outing gets its share]
   H --> I[Captions, share copies,<br>review page]
 ```
 
@@ -188,8 +199,8 @@ flowchart LR
   isn't blur. For people, it's also measured on the iris, which separates "focused on the eye" from "on the ear".
 - **Blinks and dark faces:** in a portrait or pair the worst face counts; in a group, the worse of the main
   face and the group median, because someone in a group is always blinking.
-- **VLM answers from token probabilities**, not text. Each image is encoded once and every question reuses its
-  KV cache: 0.25 s a photo instead of 1.07.
+- **VLM answers from token probabilities**, not text. Each image is read once and every question reuses that
+  work: 0.25 s a photo instead of 1.07.
 - **Time-aware diversity:** a near-copy from the same session costs a lot; the same cosplayer an hour later,
   half as much. Each outing (split at 2-hour gaps) gets its own share of picks.
 

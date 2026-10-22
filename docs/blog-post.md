@@ -3,8 +3,8 @@
 A good convention day gives me 500 photos, many of them five frames of the same cosplayer because someone
 blinked or the third pose was better. Culling that to the half I'd share used to take an evening.
 
-So I built a tool. On my own GPU it takes about five minutes for 500 photos and hands back a folder of ranked,
-captioned keepers. It never moves, deletes or edits the originals; at most it fills in empty caption and
+So I built a tool. On my own GPU it takes about five minutes for a 460-photo day and hands back a folder of
+ranked, captioned keepers. It never moves, deletes or edits the originals; at most it fills in empty caption and
 keyword fields. The code is on GitHub ([photo-picker](https://github.com/ddofer/photo-picker)).
 
 The short version:
@@ -156,8 +156,10 @@ fixed a failure:
 - Only the nearest pick costs, plus same-session stacking. My first version charged for similarity to every
   earlier pick. At a con, red-carpet shots all look alike (cosine 0.65–0.75), so it stopped at 89 of 110 and
   left out a third of what was worth sharing. Now the nearest pick costs (sim − 0.65)/0.2, and only
-  same-session picks (sim > 0.75) add to that, at (sim − 0.75)/0.1 each. The fifth frame of a portrait session
-  pays for all four before it.
+  same-session picks (sim > 0.75) add to that, at (sim − 0.75)/0.3 each. I first had 0.1 there, and it was
+  too strict: it left out a fire performer's sixth distinct move, scored far above average, while keeping an
+  eggplant mascot scored far below. Four different shots of someone interesting beat two weaker shots of two
+  people. At 0.3 that con day went from 170 to 198 picks, 14 of them the fire show instead of 8.
 - Time-aware. A similar pick shot more than 10 minutes away costs half, since the same cosplayer met again at
   4pm is often a new keeper. This gained 2 picks of agreement, and any factor from 0.3 to 0.6 did the same.
 - Per-outing quotas, proportional to √(outing size), so a busy morning can't crowd out a quiet evening. (An
@@ -289,7 +291,7 @@ catches captions that invent facts, like a year that was never in the photo.
 
 | What | Number |
 |---|---|
-| Runtime, RTX 4080 | 505 photos in 5.6 min; 234 in 3.4 min |
+| Runtime, RTX 4080 | 464 photos in 5.1 min (0.66 s a photo); 234 in about 3 min |
 | VLM | ~0.25 s a photo for all questions (was 1.07); 8.2 GB peak in 4-bit |
 | Taste training | 52.7k photos, 358 shoots, ~6 h; retrain from cache ~4 min |
 | Stars on clean shoots (within-shoot AUC) | full score 0.717; taste model alone ~0.71 |

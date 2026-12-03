@@ -115,8 +115,11 @@ def is_trashed(p):
 
 
 def sniff_rating(path):
-    """A file's XMP rating from its first 256 KB (where the XMP packet sits), decoding nothing.
+    """A file's XMP rating (.xmp sidecar first, else embedded first 256 KB), decoding nothing.
     None when unrated (0 is the camera default)."""
+    found, sc = P._sidecar_rating_raw(path)
+    if found:
+        return sc
     try:
         with open(path, 'rb') as f:
             m = P.RATING_RE.search(f.read(1 << 18))
@@ -446,6 +449,16 @@ def train():
     except ImportError:
         pass
 
+    # Optional full 1152-dim linear probe on event-centered SigLIP (PCA-64 discards fine semantic directions).
+    # Evaluated strictly out-of-fold and kept only if blending measurably lifts AUC + burst win-rate.
+    from sklearn.linear_model import LogisticRegression
+    emb_c = centred(F['emb'].astype(np.float32), groups)
+    lp_oof = np.zeros(len(y))
+    for tr, te in folds:
+        lp_oof[te] = LogisticRegression(C=0.2, max_iter=1000, class_weight='balanced', random_state=0).fit(
+            emb_c[tr], liked[tr], sample_weight=w[tr]).decision_function(emb_c[te])
+    report('linear probe (full 1152-d SigLIP)', lp_oof)
+
     # Picker's score weights and questions for each model, tuned on clean events, taste out-of-fold. The
     # model is chosen there too, on score AUC + your frame of a burst: your own stars are the labels to
     # trust, and on my library the two models' full-library numbers differ by less than their noise.
@@ -454,18 +467,40 @@ def train():
                        else kinds[k][0]['auc'] + kinds[k][0]['burst'])
     kind = max(kinds, key=merit)
     (m, oof), (W_tuned, clean) = kinds[kind], tuned[kind]
-    P.log(f'taste model: {kind} {name}')
+
+    # Test blending the full 1152-dim linear probe with the winning tree model (strictly OOF per event).
+    best_alpha, best_blend_oof, best_merit = 0.0, oof, merit(kind)
+    for alpha in (0.15, 0.25, 0.35, 0.5):
+        blended = (1.0 - alpha) * P.zgroup(oof, groups) + alpha * P.zgroup(lp_oof, groups)
+        t_b = tune(rows, y, groups, blended, stars)
+        bm = event_metrics(blended, y, groups)
+        bb = burst_metric(blended, y, rows, groups)[0]
+        b_merit = (t_b[1]['score_auc'] + t_b[1]['burst']) if t_b[0] else (bm['auc'] + bb)
+        if b_merit > best_merit + 0.002:  # must earn its keep
+            best_alpha, best_blend_oof, best_merit = alpha, blended, b_merit
+            W_tuned, clean = t_b
+            m = report(f'{kind} + {int(alpha * 100)}% 1152-d linear probe', blended)
+    oof = best_blend_oof
+    linear_probe = None
+    if best_alpha > 0.0:
+        linear_probe = LogisticRegression(C=0.2, max_iter=1000, class_weight='balanced', random_state=0).fit(
+            emb_c, liked, sample_weight=w)
+    P.log(f'taste model: {kind} {name}' + (f' + {int(best_alpha * 100)}% linear probe' if best_alpha > 0 else ''))
     model = ranker_fit(np.arange(len(y))) if kind == 'lambdarank' else HistGradientBoostingClassifier(**GB).fit(X, liked, sample_weight=w)
     # Out-of-fold scores, for looking at what the model gets wrong (its top-scored rejects, low-scored picks).
     save(dict(paths=[r['path'] for r in rows], y=y, groups=groups, oof=oof), os.path.join(CACHE, 'oof.pkl'))
-    spec = dict(version=4, name=f'{kind} {name}', auc=m['auc'], cv=m, n=len(y),
-                clean=clean, trained=datetime.now().isoformat(timespec='minutes'))
+    ver = 5 if linear_probe is not None else 4
+    spec = dict(version=ver, name=f'{kind} {name}' + (' + linear1152' if linear_probe is not None else ''),
+                auc=m['auc'], cv=m, n=len(y), clean=clean, trained=datetime.now().isoformat(timespec='minutes'))
     out = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'taste_model.pkl')
     if os.environ.get('PICKER_TRAIN_ONLY'):  # a dry run must never replace the real model
         out = os.path.join(CACHE, 'taste_model.dry-run.pkl')
     elif os.path.exists(out):  # keep the previous model next to it, in case the new one disappoints
         os.replace(out, out.replace('.pkl', '.previous.pkl'))
     keep = dict(bundle, spec=spec, model=model)
+    if linear_probe is not None:
+        keep['linear_probe'] = linear_probe
+        keep['probe_blend'] = best_alpha
     if W_tuned:
         keep['W'] = W_tuned
     save(keep, out)

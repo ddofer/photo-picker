@@ -17,6 +17,7 @@ shortest side <= 7000px, optionally signed bottom-right with --watermark; short 
 exiftool is on PATH), captions.txt and picker.json.
 """
 import argparse, contextlib, io, json, os, queue, re, shutil, subprocess, sys, tempfile, threading, time, warnings, webbrowser
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from functools import lru_cache
@@ -61,7 +62,7 @@ VLM_SIDE = 768  # long edge fed to the VLM: ~380 visual tokens, enough to see ey
 # AUC 0.606 vs 0.592, the frame I chose from a burst 0.589 vs 0.570).
 # train_taste.py refits all of these on your picks; see adopt().
 W = dict(sharp=0.8, clip=3.0, face=0.5, face_sharp=0.8, aesthetic=1.5, fgaes=1.0, allure=1.0, taste=2.0,
-         rated=1.5, edited=0.3, vlm=1.5, probe=1.0, blink=1.0, dark_face=1.0)
+         rated=1.5, edited=0.3, vlm=1.5, probe=1.0, blink=1.0, dark_face=1.0, smile=0.25, non_photo=2.0)
 W_HAND = dict(W)  # as above: adopt() scales taste from here, so calling it twice is the same as once
 EYES_SHUT = 0.5  # MediaPipe eyes-open below this = a blink: the blink term and the 'eyes closed' flag
 DARK_FACE = 70   # subject brightness (0-255) where the dark_face term starts; full 40 levels lower
@@ -71,12 +72,24 @@ DARK_FACE = 70   # subject brightness (0-255) where the dark_face term starts; f
 BLUR = 0.04         # focus gate: clearly blurred frames score ~0.03 or less; 0.06 cut usable soft portraits
 SCENE_SIM = 0.90    # SigLIP cosine floor to stay in a scene
 SCENE_GAP = 30                         # s: a longer gap between frames starts a new scene
+SCENE_MAX_SPAN = 120                   # s: max span from scene anchor (prevents chaining drift on long walks)
+SCENE_ANCHOR_SIM = 0.84                # SigLIP cosine floor to scene anchor (allows natural pose progression)
 OUTING_GAP = 7200                      # s: a longer gap starts a new outing, with its own share of picks
 DUP_SIM = 0.90                         # this close to a pick: skipped outright, whenever it was shot
 NEAR_SIM, NEAR_SPREAD = 0.65, 0.2      # the nearest pick costs (sim - NEAR_SIM) / NEAR_SPREAD score spreads
 SESSION_SIM, SESSION_K = 0.75, 0.3     # each same-session pick adds (sim - SESSION_SIM) / SESSION_K more
 REVISIT_GAP, REVISIT_COST = 600, 0.5   # a similar pick shot over REVISIT_GAP s away costs only this share
 STOP_SD = 1.5                          # stop short once the best left is this many spreads below the mean
+FEATURE_CACHE = 'picker_cache.npz'     # stored ONLY inside the output folder (deleted when you delete picks)
+CACHE_VER = 1
+
+# Optional shoot profiles (--profile). Default keeps your current weights + allure on with zero extra flags.
+PROFILES = {
+    'default': dict(),
+    'general': dict(allure=0.0),
+    'social': dict(allure=1.0, smile=0.45, aesthetic=1.8, vlm=1.8),
+    'landscape': dict(allure=0.0, face=0.0, smile=0.0, sharp=1.2, aesthetic=2.0),
+}
 
 # SigLIP zero-shot genres. The aesthetic head loves sunsets and punishes street clutter,
 # so it is z-scored within genre; 'abstract' also switches off the sharpness terms.
@@ -111,6 +124,9 @@ TRAITS = ['an attractive, photogenic person', 'a striking cosplayer in an elabor
 ALLURE = ['a sensual portrait', 'a sexy, glamorous photo of a beautiful woman',
           'a stunning portrait of a beautiful woman with great makeup']
 ALLURE_SCALE = (0.0027, 0.0361)  # portraits average +1.3 sd, cosplay +0.3, landscapes -0.3
+# Non-photo soft-demote prompts (kept separate from GENRES/TRAITS so taste_model.pkl feature dims stay exact).
+NON_PHOTO = ['a screenshot of a phone or computer screen', 'a photo of a printed document or receipt',
+             'an accidental blurry photo of the floor or inside a pocket']
 PEOPLE = {'portrait', 'people', 'cosplay', 'street'}
 
 # VLM editor probes: (name, question, applies-to(row), weight). One fact per question, answered
@@ -184,7 +200,7 @@ def new_face_models():
                     output_face_blendshapes=True, output_facial_transformation_matrixes=True)))
 
 
-def faces(img, gray, lap, big):
+def faces(img, gray, lap, big, noise_sigma=0.0):
     """Faces at 800px: count, the largest one's size and focus, and -- read from each main face's crop
     (MediaPipe needs the face big in its input) -- eyes open, smile, gaze at camera and head yaw.
     eyes_open_min is the worst of the main faces; n_eyes how many main faces were read.
@@ -193,7 +209,7 @@ def faces(img, gray, lap, big):
     copy per thread only contends (464 Cyprus ComicCon photos: 136 s with 16 copies, 93 s with 4, 85 s with 2)."""
     models = _face_pool.get() or new_face_models()
     try:
-        return _faces(img, gray, lap, big, *models)
+        return _faces(img, gray, lap, big, *models, noise_sigma=noise_sigma)
     finally:
         _face_pool.put(models)
 
@@ -201,7 +217,7 @@ def faces(img, gray, lap, big):
 IRIS, CORNERS = (468, 473), ((33, 133), (362, 263))  # MediaPipe landmarks: iris centres, eye corners
 
 
-def eye_focus(big, k, pts, eye):
+def eye_focus(big, k, pts, eye, noise_sigma=0.0):
     """Focus of one eye on the 1600px image: a square around the iris, about the eye's width."""
     (cx, cy), (a, b) = pts[IRIS[eye]], CORNERS[eye]
     half = 0.6 * float(np.hypot(*(np.subtract(pts[a], pts[b])))) * k
@@ -211,10 +227,10 @@ def eye_focus(big, k, pts, eye):
     patch = big[max(0, y0):y0 + int(2 * half), max(0, x0):x0 + int(2 * half)]
     if min(patch.shape) < 8:
         return None
-    return focus(cv2.Laplacian(patch, cv2.CV_64F), patch, 5.0)
+    return focus(cv2.Laplacian(patch, cv2.CV_64F), patch, 5.0, noise_sigma)
 
 
-def _faces(img, gray, lap, big, det, marks):
+def _faces(img, gray, lap, big, det, marks, noise_sigma=0.0):
     import mediapipe as mp
     h, w = gray.shape
     det.setInputSize((w, h))
@@ -230,9 +246,10 @@ def _faces(img, gray, lap, big, det, marks):
     out['face_box'] = (x, y, fw, fh)
     out['face_area'] = fw * fh / gray.size
     out['face_lum'] = float(gray[y:y + fh, x:x + fw].mean())  # a lit subject on a black stage is fine; a dark face isn't
-    # Soft face = soft photo; a dim face (little contrast) is unknown, not soft.
-    out['face_sharp'] = focus(lap[y:y + fh, x:x + fw], gray[y:y + fh, x:x + fw], texture_floor(gray))
+    # Soft face = soft photo; a dim or noise-dominated face is unknown, not falsely sharp.
+    out['face_sharp'] = focus(lap[y:y + fh, x:x + fw], gray[y:y + fh, x:x + fw], texture_floor(gray), noise_sigma)
     k = big.shape[1] / w
+    big_nsig = noise_sigma if big is gray else estimate_noise_sigma(big)
     reads, lums = [], []
     for x, y, fw, fh in boxes[:6]:
         if fw * fh < 0.25 * boxes[0][2] * boxes[0][3]:
@@ -253,7 +270,7 @@ def _faces(img, gray, lap, big, det, marks):
             R = np.asarray(res.facial_transformation_matrixes[0])[:3, :3]
             marks_ = res.face_landmarks[0]
             pts = [(x0 + q.x * cw, y0 + q.y * ch) for q in marks_]  # back in 800px frame coordinates
-            ef = [f for f in (eye_focus(big, k, pts, e) for e in (0, 1)) if f is not None] if len(pts) > 473 else []
+            ef = [f for f in (eye_focus(big, k, pts, e, big_nsig) for e in (0, 1)) if f is not None] if len(pts) > 473 else []
             reads.append((1 - max(d['eyeBlinkLeft'], d['eyeBlinkRight']),
                           (d['mouthSmileLeft'] + d['mouthSmileRight']) / 2, 1 - look,
                           abs(float(np.degrees(np.arctan2(R[0, 2], R[2, 2])))), max(ef, default=None)))
@@ -311,9 +328,17 @@ def human_pick(path):
 
 def default_out(folder):
     """'<folder> (picker)' on the Desktop, like a Picasa export: nothing lands inside a watched
-    photo library, where Picasa would index the copies as duplicates."""
+    photo library, where Picasa would index the copies as duplicates. Detects Windows Desktop under WSL2 too."""
     home = os.path.expanduser('~')
     desks = [os.path.join(home, 'Desktop'), os.path.join(home, 'OneDrive', 'Desktop')]  # OneDrive-backed Windows
+    if os.name != 'nt' and os.path.isdir('/mnt/c/Users'):  # WSL2: prefer Windows Desktop over parent photo dir
+        win_users = [os.environ.get('USER', '')]
+        with contextlib.suppress(OSError):
+            skip = {'public', 'default', 'default user', 'all users', 'desktop.ini'}
+            win_users += [u for u in sorted(os.listdir('/mnt/c/Users')) if u.lower() not in skip and u not in win_users]
+        for u in win_users:
+            if u:
+                desks += [f'/mnt/c/Users/{u}/OneDrive/Desktop', f'/mnt/c/Users/{u}/Desktop']
     base = next((d for d in desks if os.path.isdir(d)), os.path.dirname(os.path.abspath(folder)))
     return os.path.join(base, os.path.basename(os.path.abspath(folder)) + ' (picker)')
 
@@ -360,14 +385,58 @@ def open_image(path, full=False):
     return im
 
 
-RATING_RE = re.compile(rb'xmp:Rating(?:="|>)(-?\d)')  # in the XMP packet, as an attribute or an element
+RATING_RE = re.compile(rb'(?:xmp|xap):Rating\s*(?:=\s*["\']|>)\s*(-?\d)')  # XMP attribute or element
 
 
-def file_rating(img, ex=None):
-    """Existing star rating (Lightroom/Explorer/Bridge), or None. -1 = rejected; 0 means unrated."""
+def _sidecar_rating_raw(path):
+    """Returns (has_rating_tag, value_or_None) from an .xmp sidecar so explicit Rating=0 overrides embedded."""
+    if not path:
+        return False, None
+    stem = os.path.splitext(path)[0]
+    for cand in (stem + '.xmp', path + '.xmp', stem + '.XMP', path + '.XMP'):
+        try:
+            with open(cand, 'rb') as f:
+                m = RATING_RE.search(f.read(1 << 18))
+            if m:
+                v = int(m.group(1))
+                return True, (v if v else None)
+        except OSError:
+            pass
+    return False, None
+
+
+def sidecar_rating(path):
+    """Lightroom / Bridge / Darktable .xmp sidecar rating (<stem>.xmp or <path>.xmp), or None."""
+    return _sidecar_rating_raw(path)[1]
+
+
+def file_rating(img, ex=None, path=None):
+    """Existing star rating (XMP sidecar, embedded XMP, or EXIF), or None. -1 = rejected; 0 = unrated."""
+    found, sc = _sidecar_rating_raw(path)
+    if found:
+        return sc
     m = RATING_RE.search(img.info.get('xmp') or b'')
     v = int(m.group(1)) if m else (ex or img.getexif()).get(Base.Rating)
     return int(v) if v else None
+
+
+def quick_rating(path):
+    """Fast rating read without decoding pixels: checks .xmp sidecar first, then file's first 256 KB XMP."""
+    found, sc = _sidecar_rating_raw(path)
+    if found:
+        return sc
+    try:
+        with open(path, 'rb') as f:
+            m = RATING_RE.search(f.read(1 << 18))
+        if m:
+            v = int(m.group(1))
+            return v if v else None
+    except OSError:
+        pass
+    with contextlib.suppress(Exception):
+        with open_image(path) as im:
+            return file_rating(im)
+    return None
 
 
 def read_meta(img, path):
@@ -376,6 +445,10 @@ def read_meta(img, path):
     raw = sub.get(Base.DateTimeOriginal) or ex.get(Base.DateTime)
     try:
         t = datetime.strptime(raw, '%Y:%m:%d %H:%M:%S').timestamp()
+        # SubSecTimeOriginal (0x9291; PIL Base lacks this constant) preserves true 10-30fps burst ordering.
+        ss = str(sub.get(0x9291) or sub.get(0x9292) or ex.get(0x9290) or '').strip('\x00 ')
+        if ss.isdigit():
+            t += int(ss) / (10 ** len(ss))
     except (TypeError, ValueError):
         t = os.path.getmtime(path)
 
@@ -385,12 +458,12 @@ def read_meta(img, path):
         return float(v) if v else None
     sw = str(ex.get(Base.Software) or '')
     return dict(time=t, hour=datetime.fromtimestamp(t).hour, exposure=num(Base.ExposureTime),
-                rating=file_rating(img, ex),
+                rating=file_rating(img, ex, path),
                 focal=num(Base.FocalLength), fnumber=num(Base.FNumber), iso=num(Base.ISOSpeedRatings),
                 edited=bool(re.search(r'lightroom|photoshop|capture one|darktable|snapseed|dxo|luminar|gimp', sw, re.I)))
 
 
-def load(path):
+def load(path, need_crop=True):
     """Decode once at reduced size (JPEG DCT scaling) and derive everything the GPU stage needs."""
     try:
         with open_image(path) as im:
@@ -409,8 +482,12 @@ def load(path):
     im.thumbnail((WORK, WORK), Image.BILINEAR)
     rgb = np.asarray(im)
     row = dict(path=path, aspect=im.width / im.height, **meta, **measure(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), big))
+    if row['face_box'] is not None:  # normalized [x, y, w, h] for review UI eye/face loupe
+        x, y, fw, fh = row['face_box']
+        row['face_box_norm'] = [round(x / im.width, 4), round(y / im.height, 4),
+                                round(fw / im.width, 4), round(fh / im.height, 4)]
     row['px800'] = rgb  # FGAesQ
-    row['px_crop'] = person_crop(rgb, row.get('face_box'))
+    row['px_crop'] = person_crop(rgb, row.get('face_box')) if need_crop else None
     row['px'] = np.asarray(im.resize((384, 384), Image.BICUBIC))  # SigLIP squashes, no crop
     im.thumbnail((512, 512), Image.BICUBIC)
     row['px512'] = np.asarray(im)  # NIMA / MUSIQ keep the aspect ratio
@@ -431,11 +508,41 @@ def person_crop(rgb, box):
     return cv2.resize(np.ascontiguousarray(rgb[y0:y1, x0:x1]), (384, 384), interpolation=cv2.INTER_AREA)
 
 
-def focus(lap, gray, min_sd):
+_IMMERKAER = np.array([[1, -2, 1], [-2, 4, -2], [1, -2, 1]], np.float32)
+
+
+def estimate_noise_sigma(gray, tiles=(6, 8)):
+    """Estimate sensor-noise std via Immerkaer's 3x3 kernel on the flattest 25% of tiles
+    (cancels linear edges/gradients; 0 on clean synthetic frames)."""
+    h, w = gray.shape
+    th, tw = h // tiles[0], w // tiles[1]
+    if th < 8 or tw < 8:
+        return 0.0
+    g = gray.astype(np.float32)
+    resp = np.abs(cv2.filter2D(g, cv2.CV_32F, _IMMERKAER))
+    stats = []
+    for y in range(0, h - th + 1, th):
+        for x in range(0, w - tw + 1, tw):
+            patch = g[y:y + th, x:x + tw]
+            m = float(patch.mean())
+            if 10.0 < m < 245.0:
+                stats.append((float(patch.std()), float(resp[y:y + th, x:x + tw].mean())))
+    if len(stats) < 4:
+        return 0.0
+    stats.sort(key=lambda t: t[0])
+    quiet = stats[:max(2, len(stats) // 4)]
+    return float(np.median([q[1] for q in quiet])) * (np.sqrt(np.pi / 2.0) / 6.0)
+
+
+def focus(lap, gray, min_sd, noise_sigma=0.0):
     """Laplacian variance over the region's own contrast: dimensionless, so soft light or fog
-    doesn't read as blur. Flat regions (sky, bokeh discs) are skipped -- there it's only noise."""
-    sd = gray.std()
-    return float(lap.var() / sd ** 2) if sd > min_sd else None
+    doesn't read as blur. Flat or noise-dominated regions (sky, bokeh, high-ISO grain) are skipped."""
+    sd = float(gray.std())
+    if sd <= max(min_sd, 1.5 * noise_sigma):
+        return None
+    # Laplacian variance of white noise is 20*sigma^2; 1.15x accounts for 90th-percentile tile sampling variance.
+    noise_var = 1.15 * 20.0 * (noise_sigma ** 2)
+    return float(max(0.0, float(lap.var()) - noise_var) / sd ** 2)
 
 
 def texture_floor(gray):
@@ -443,7 +550,7 @@ def texture_floor(gray):
     return float(np.clip(0.3 * gray.std(), 3.0, 10.0))
 
 
-def tile_sharpness(lap, gray, tiles=(6, 8)):
+def tile_sharpness(lap, gray, tiles=(6, 8), noise_sigma=0.0):
     """Focus of the sharpest textured region, not the frame: bokeh is not a flaw.
 
     Scale on 800px: a sigma-1.5 Gaussian blur of a sharp photo lands ~0.03; real photos ~0.1-2.
@@ -451,7 +558,7 @@ def tile_sharpness(lap, gray, tiles=(6, 8)):
     h, w = gray.shape
     th, tw = h // tiles[0], w // tiles[1]
     floor = texture_floor(gray)
-    v = [focus(lap[y:y + th, x:x + tw], gray[y:y + th, x:x + tw], floor)
+    v = [focus(lap[y:y + th, x:x + tw], gray[y:y + th, x:x + tw], floor, noise_sigma)
          for y in range(0, h - th + 1, th) for x in range(0, w - tw + 1, tw)]
     v = [f for f in v if f is not None]
     return float(np.percentile(v, 90)) if v else float('nan')  # nothing textured: unknown, not blurred
@@ -460,11 +567,12 @@ def tile_sharpness(lap, gray, tiles=(6, 8)):
 def measure(img, big=None):
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     lap = cv2.Laplacian(gray, cv2.CV_64F)
+    nsig = estimate_noise_sigma(gray)
     b, g, r = cv2.split(img.astype(np.float32))
     hist = np.bincount(gray.ravel(), minlength=256) / gray.size
     nz = hist[hist > 0]
     return dict(
-        sharp=tile_sharpness(lap, gray),
+        sharp=tile_sharpness(lap, gray, noise_sigma=nsig),
         contrast=float(gray.std()),
         entropy=float(-(nz * np.log2(nz)).sum()),
         colorfulness=float(np.std(np.abs(r - g)) + np.std(np.abs(0.5 * (r + g) - b))),
@@ -473,7 +581,7 @@ def measure(img, big=None):
         # (however small) keeps a low-key frame.
         junk=bool((gray.mean() < 25 and gray.max() < 120)
                   or (gray.mean() > 235 and np.percentile(gray, 1) > 200)),
-        **faces(img, gray, lap, gray if big is None else big))
+        **faces(img, gray, lap, gray if big is None else big, noise_sigma=nsig))
 
 
 # ---------------------------------------------------------------- GPU stage 1: SigLIP
@@ -520,14 +628,14 @@ def siglip():
             t = tok([f'This is {p}.' for p in prompts], padding='max_length', max_length=64, return_tensors='pt').to(dev)
             e = model.text_model(**t).pooler_output
             return e / e.norm(dim=-1, keepdim=True)
-    txt, traits = text(GENRES.values()), text(TRAITS + ALLURE)
+    txt, traits, non_photo_txt = text(GENRES.values()), text(TRAITS + ALLURE), text(NON_PHOTO)
     # Two more aesthetic predictors, from pyiqa. Measured on 1,414 of my photos against my Picasa
     # stars: v2.5 alone swung from AUC 0.66 to 0.37 (worse than chance) by folder; averaging it with
     # NIMA and MUSIQ-AVA held 0.65-0.68 everywhere, for ~+30s per 1,000 photos.
     import pyiqa
     with contextlib.redirect_stdout(io.StringIO()):  # pyiqa prints a line per checkpoint it loads
         iqa = [pyiqa.create_metric(n, device=dev, as_loss=False) for n in ('nima', 'musiq-ava')]
-    return model, head, txt, traits, dt, dev, iqa
+    return model, head, txt, traits, dt, dev, iqa, non_photo_txt
 
 
 FG_CODE = 'https://raw.githubusercontent.com/yzc-ippl/FG-IAA/a1b2250da2e8bfc466ed3172de29310bafa0283f/FGAesQ_Inference/utils/'
@@ -581,27 +689,34 @@ def fg_scores(imgs, keys, draws=3):
     """FGAesQ scores (~1-10). It looks at 511 random patches, so each photo gets the mean of 3 draws,
     seeded by its path: the same photo scores the same on every run. 800px input: at full resolution
     the draws disagreed almost as much as different photos did (and preparing the input took 0.8 s)."""
+    if not imgs:
+        return np.array([], float)
     fg = fgaesq()
     if fg is None:
         return np.full(len(imgs), np.nan)
     import random, zlib, torch
     model, pre = fg
+    dev = device()
+    amp = torch.amp.autocast('cuda', dtype=torch.bfloat16) if dev == 'cuda' else contextlib.nullcontext()
     out = []
     for d in range(draws):
         prepped = []
         for im, k in zip(imgs, keys):
             random.seed(zlib.crc32(f'{k}#{d}'.encode()))
             prepped.append(pre.process_image(im))
-        P, E, M = (torch.stack([x[j] for x in prepped]).to(device()) for j in range(3))
-        with torch.no_grad():
+        P, E, M = (torch.stack([x[j] for x in prepped]).to(dev) for j in range(3))
+        with torch.no_grad(), amp:
             out.append(model(P, E, M).squeeze(-1).float().cpu().numpy())
     return np.mean(out, 0)
 
 
-def embed_all(paths, batch=32, keep=False):
+def embed_all(paths, batch=32, keep=False, need_crop=True):
     """Stream decode -> SigLIP. Returns rows with emb (L2-normed), aesthetic (~1-10) and genre.
 
-    keep=True leaves the models loaded (train_taste.py and eval_stars.py embed folder by folder)."""
+    keep=True leaves the models loaded (train_taste.py and eval_stars.py embed folder by folder).
+    need_crop=False skips person_crop and its second SigLIP forward pass when taste_model doesn't use it."""
+    if not paths:
+        return []
     import torch
     names = list(GENRES)
     rows, buf = [], []
@@ -610,46 +725,70 @@ def embed_all(paths, batch=32, keep=False):
         px = torch.from_numpy(np.stack([r.pop('px') for r in buf])).to(dev).permute(0, 3, 1, 2)
         px = px.to(dt) / 127.5 - 1  # SigLIP: mean 0.5, std 0.5 on every channel
         crops = [r.pop('px_crop') for r in buf]
-        has = [i for i, c in enumerate(crops) if c is not None]
+        has = [i for i, c in enumerate(crops) if c is not None] if need_crop else []
+        amp = torch.amp.autocast('cuda', dtype=torch.bfloat16) if dev == 'cuda' else contextlib.nullcontext()
         with torch.no_grad():
             e = model.vision_model(pixel_values=px).pooler_output
             e = e / e.norm(dim=-1, keepdim=True)
             aes = head(e).squeeze(-1).float().cpu().numpy()
             gsim = (e @ txt.T).float()
             tsim = (e @ traits.T).float().cpu().numpy()
+            npsim = (e @ non_photo_txt.T).float().max(-1).values.cpu().numpy()
             ce = None
             if has:
                 cx = torch.from_numpy(np.stack([crops[i] for i in has])).to(dev).permute(0, 3, 1, 2).to(dt) / 127.5 - 1
                 ce = model.vision_model(pixel_values=cx).pooler_output
                 ce = (ce / ce.norm(dim=-1, keepdim=True)).float().cpu().numpy()
             g = gsim.argmax(-1).cpu().numpy()
+            gmax = gsim.max(-1).values.cpu().numpy()
             by_shape = {}
-            for r in buf:  # NIMA / MUSIQ: one call per image size (a shoot has a few aspect ratios)
-                by_shape.setdefault(r['px512'].shape, []).append(r)
-            for same in by_shape.values():
-                x = torch.from_numpy(np.stack([r.pop('px512') for r in same])).to(dev).permute(0, 3, 1, 2).float() / 255
-                for k, m in zip(('nima', 'musiq'), iqa):
-                    for r, v in zip(same, m(x).flatten().tolist()):
-                        r[k] = float(v)
-        for r, v in zip(buf, fg_scores([Image.fromarray(r.pop('px800')) for r in buf], [r['path'] for r in buf])):
+            for r in buf:  # skip NIMA/MUSIQ on obvious junk frames; batch the rest by shape
+                im512 = r.pop('px512')
+                if r['junk']:
+                    r['nima'], r['musiq'] = float('nan'), float('nan')
+                else:
+                    by_shape.setdefault(im512.shape, []).append((r, im512))
+            with amp:
+                for same in by_shape.values():
+                    x = torch.from_numpy(np.stack([im512 for _, im512 in same])).to(dev).permute(0, 3, 1, 2).float() / 255
+                    for k, m in zip(('nima', 'musiq'), iqa):
+                        for (r, _), v in zip(same, m(x).float().flatten().tolist()):
+                            r[k] = float(v)
+        fg_rows, fg_imgs, fg_keys = [], [], []
+        for r in buf:
+            im800 = r.pop('px800')
+            if r['junk']:
+                r['fgaes'] = float('nan')
+            else:
+                fg_rows.append(r)
+                fg_imgs.append(Image.fromarray(im800))
+                fg_keys.append(r['path'])
+        for r, v in zip(fg_rows, fg_scores(fg_imgs, fg_keys)):
             r['fgaes'] = float(v)
         nt = len(TRAITS)
-        for r, v, ei, gi, gs, ts in zip(buf, aes, e.float().cpu().numpy(), g, gsim.cpu().numpy(), tsim):
+        for r, v, ei, gi, gs, gm, ts, npv in zip(buf, aes, e.float().cpu().numpy(), g, gsim.cpu().numpy(), gmax, tsim, npsim):
             r.update(aesthetic=float(v), emb=ei, genre=names[gi], genre_sim=gs, trait_sim=ts[:nt],
-                     allure=float(ts[nt:].mean()), crop_emb=None)
+                     allure=float(ts[nt:].mean()), crop_emb=None,
+                     non_photo=bool(npv > 0.14 and npv > float(gm) + 0.02))
         for k, i in enumerate(has):
             buf[i]['crop_emb'] = ce[k]
         rows.extend(buf)
         buf.clear()
         print(f'\r  {len(rows)}/{len(paths)}', end='', flush=True)
 
+    # Bounded prefetch (~4 batches in flight): caps RAM on 3k-5k photo shoots instead of queueing all at once.
+    max_inflight = max(batch * 4, 64)
     with ThreadPoolExecutor(min(16, os.cpu_count() or 4)) as ex:  # PIL/cv2 release the GIL
-        loaded = ex.map(load, paths)  # submitted now: the first photos decode while the models load
-        # shortcut: every photo is queued at once; on a GPU slower than 16 decoders, finished rows pile up
-        # (~2.7 MB each). Bound the prefetch (a deque of ~4 batches) if that ever matters.
-        model, head, txt, traits, dt, dev, iqa = siglip()
+        it = iter(paths)
+        pending = deque()
+        for _ in range(min(max_inflight, len(paths))):
+            pending.append(ex.submit(load, next(it), need_crop))
+        model, head, txt, traits, dt, dev, iqa, non_photo_txt = siglip()
         fgaesq()
-        for r in loaded:
+        while pending:
+            r = pending.popleft().result()
+            with contextlib.suppress(StopIteration):
+                pending.append(ex.submit(load, next(it), need_crop))
             if r:
                 buf.append(r)
             if len(buf) == batch:
@@ -669,19 +808,162 @@ def embed_all(paths, batch=32, keep=False):
     return rows
 
 
+# ---------------------------------------------------------------- in-output feature cache
+
+_CACHE_SKIP_KEYS = {'emb', 'genre_sim', 'trait_sim', 'crop_emb', 'rating', 'stars', 'rated',
+                    'score', 'final', 'vlm', 'vlm_total', 'pick', 'rank', 'tie', 'file', 'flags', 'taste'}
+
+
+def feature_cache_key(need_crop=False):
+    import hashlib
+    spec = repr((CACHE_VER, WORK, SIGLIP, list(GENRES), TRAITS, ALLURE, NON_PHOTO, AES_URL, bool(need_crop)))
+    return hashlib.sha1(spec.encode()).hexdigest()[:12]
+
+
+def _file_sig(path):
+    try:
+        st = os.stat(path)
+        return os.path.normcase(path), int(st.st_size), int(st.st_mtime_ns)
+    except OSError:
+        return None
+
+
+def load_feature_cache(out_dir, need_crop=False):
+    """Load cached CPU/GPU features from <out_dir>/picker_cache.npz (allow_pickle=False).
+    Returns {(norm_path, size, mtime_ns): row} or {} if missing/stale."""
+    cache_path = os.path.join(out_dir, FEATURE_CACHE)
+    if not os.path.isfile(cache_path):
+        return {}
+    try:
+        with np.load(cache_path, allow_pickle=False) as zf:
+            meta = json.loads(bytes(zf['index_json'].tolist()).decode('utf-8'))
+            if meta.get('key') != feature_cache_key(need_crop):
+                return {}
+            emb = zf['emb']
+            gsim = zf['genre_sim']
+            tsim = zf['trait_sim']
+            crop_idx = zf['crop_idx'] if 'crop_idx' in zf else np.array([], np.int32)
+            crop_emb = zf['crop_emb'] if 'crop_emb' in zf else None
+            crop_map = {int(idx): crop_emb[k].astype(np.float32) for k, idx in enumerate(crop_idx)} if crop_emb is not None else {}
+            out = {}
+            for i, entry in enumerate(meta.get('entries', [])):
+                sig = (entry['norm'], int(entry['size']), int(entry['mtime_ns']))
+                r = dict(entry['row'])
+                if r.get('face_box') is not None:
+                    r['face_box'] = tuple(r['face_box'])
+                r['emb'] = emb[i].astype(np.float32)
+                r['genre_sim'] = gsim[i].astype(np.float32)
+                r['trait_sim'] = tsim[i].astype(np.float32)
+                r['crop_emb'] = crop_map.get(i)
+                out[sig] = r
+            return out
+    except Exception:
+        return {}
+
+
+def save_feature_cache(out_dir, rows, need_crop=False):
+    """Save CPU/GPU features into <out_dir>/picker_cache.npz atomically (no caches outside out_dir)."""
+    if not rows:
+        return
+    os.makedirs(out_dir, exist_ok=True)
+    entries, embs, gsims, tsims, c_idx, c_embs = [], [], [], [], [], []
+    for r in rows:
+        sig = _file_sig(r['path'])
+        if not sig or 'emb' not in r:
+            continue
+        idx = len(entries)
+        clean = {}
+        for k, v in r.items():
+            if k in _CACHE_SKIP_KEYS:
+                continue
+            if isinstance(v, (np.floating, float)):
+                clean[k] = None if not np.isfinite(v) else float(v)
+            elif isinstance(v, (np.integer, int)):
+                clean[k] = int(v)
+            elif isinstance(v, (np.bool_, bool)):
+                clean[k] = bool(v)
+            elif isinstance(v, tuple):
+                clean[k] = list(v)
+            else:
+                clean[k] = v
+        entries.append(dict(norm=sig[0], size=sig[1], mtime_ns=sig[2], row=clean))
+        embs.append(np.asarray(r['emb'], np.float16))
+        gsims.append(np.asarray(r['genre_sim'], np.float16))
+        tsims.append(np.asarray(r['trait_sim'], np.float16))
+        if need_crop and r.get('crop_emb') is not None:
+            c_idx.append(idx)
+            c_embs.append(np.asarray(r['crop_emb'], np.float16))
+    if not entries:
+        return
+    payload = dict(
+        index_json=np.frombuffer(json.dumps(dict(key=feature_cache_key(need_crop), entries=entries),
+                                            ensure_ascii=False).encode('utf-8'), dtype=np.uint8),
+        emb=np.stack(embs),
+        genre_sim=np.stack(gsims),
+        trait_sim=np.stack(tsims),
+        crop_idx=np.array(c_idx, np.int32),
+        crop_emb=np.stack(c_embs) if c_embs else np.zeros((0, embs[0].shape[0]), np.float16),
+    )
+    dst = os.path.join(out_dir, FEATURE_CACHE)
+    tmp = dst + '.tmp.npz'
+    try:
+        np.savez(tmp, **payload)
+        os.replace(tmp, dst)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+
+
+def embed_cached(paths, out_dir, need_crop=False):
+    """Reuse <out_dir>/picker_cache.npz for unchanged photos; always re-read mutable ratings fresh."""
+    cached = load_feature_cache(out_dir, need_crop=need_crop)
+    hits, misses = {}, []
+    for p in paths:
+        sig = _file_sig(p)
+        if sig and sig in cached:
+            r = dict(cached[sig])
+            r['path'] = p
+            for k in ('sharp', 'aesthetic', 'nima', 'musiq', 'fgaes', 'allure'):
+                if r.get(k) is None:
+                    r[k] = float('nan')
+            hits[p] = r
+        else:
+            misses.append(p)
+    if hits:  # mutable ratings (.xmp sidecar / embedded XMP) are never trusted from cache
+        with ThreadPoolExecutor(min(16, os.cpu_count() or 4)) as ex:
+            for r, rat in zip(hits.values(), ex.map(quick_rating, [r['path'] for r in hits.values()])):
+                r['rating'] = rat
+    fresh = {}
+    if misses:
+        if hits:
+            log(f'feature cache: {len(hits)} reused, {len(misses)} new to analyse')
+        for r in embed_all(misses, need_crop=need_crop):
+            fresh[r['path']] = r
+    elif hits:
+        log(f'feature cache: all {len(hits)} photos reused from {FEATURE_CACHE}')
+    rows = [hits[p] if p in hits else fresh[p] for p in paths if p in hits or p in fresh]
+    if misses or len(rows) != len(cached):
+        save_feature_cache(out_dir, rows, need_crop=need_crop)
+    return rows
+
+
 # ---------------------------------------------------------------- grouping + scoring
 
-def scenes(rows, gap, sim):
-    """Chain shots into scenes: consecutive, close in time, and similar (SigLIP cosine).
-
-    Handheld reframing barely moves a SigLIP embedding, a new subject moves it a lot,
-    so similarity is a far better veto than pixels.
-    """
+def scenes(rows, gap, sim, max_span=SCENE_MAX_SPAN, anchor_sim=SCENE_ANCHOR_SIM):
+    """Chain shots into scenes: consecutive, close in time, and similar (SigLIP cosine),
+    bounded by the scene's anchor so a long walk/pan cannot drift into one giant scene."""
     rows.sort(key=lambda r: (r['time'], r['path']))
-    sid = 0
+    sid, anchor = 0, None
     for i, r in enumerate(rows):
-        if i and not (r['time'] - rows[i - 1]['time'] <= gap and float(r['emb'] @ rows[i - 1]['emb']) >= sim):
-            sid += 1
+        if i == 0:
+            anchor = r
+        else:
+            prev = rows[i - 1]
+            same_prev = (r['time'] - prev['time'] <= gap and float(r['emb'] @ prev['emb']) >= sim)
+            same_anchor = (r['time'] - anchor['time'] <= max_span and float(r['emb'] @ anchor['emb']) >= min(sim, anchor_sim))
+            if not (same_prev and same_anchor):
+                sid += 1
+                anchor = r
         r['scene'] = sid
     return sid + 1
 
@@ -765,37 +1047,53 @@ def score_terms(rows):
     # on the Cyprus ComicCon picks (0.44), but the ensemble holds up where any one of them swings by folder.
     # Q-ReAlign-mini (pyiqa, expert-rated aesthetics) was tried: 0.57 alone, and it lowered the mix.
     aes = sum(z([r.get(k, 0.0) for r in rows]) for k in ('aesthetic', 'nima', 'musiq'))
-    genre = [r['genre'] for r in rows]
+    # Group shots (3+ main faces) get their own normalization bucket so indoor groups don't lose to solo portraits.
+    norm_group = ['group' if (r.get('n_main') or 0) >= 3 else r['genre'] for r in rows]
     # Someone's eyes shut (blink > 0.5 on any main face) is a flaw in every genre, groups most of all.
     eyes = np.array([shut_eyes_basis(r) for r in rows])
     # A dark subject (face below DARK_FACE), not a dark frame: spot-lit stage performers on black score
     # 110-160, candle-lit faces 60-120; the dark shots I deleted from Icon 2026 day 2 were 24-45.
     flum = np.array([subject_lum(r) for r in rows], float)
     allure = np.array([r.get('allure', np.nan) for r in rows], float)
+    smiles = np.array([r.get('smile') if r.get('smile') is not None else np.nan for r in rows], float)
+    smile_bonus = np.where((eyes >= EYES_SHUT) & np.isfinite(smiles), np.clip(smiles, 0.0, 1.0), 0.0)
+    # Respect explicit review-page stars first, then file ratings (even under --no-tag-originals).
+    eff_rating = [r['stars'] if r.get('stars') is not None else r.get('rating') for r in rows]
     return dict(
         sharp=sharp_on * z(np.log1p(sharp)),
         clip=-np.maximum(0, np.array([r['clipped'] for r in rows]) - 0.02),
         face=np.minimum(1, np.array([r['face_area'] for r in rows]) * 40),  # 0 without a face
         face_sharp=sharp_on * fsz,
-        aesthetic=0.3 * z(aes) + 0.7 * zgroup(aes, genre),
+        aesthetic=0.3 * z(aes) + 0.7 * zgroup(aes, norm_group),
         fgaes=z([r.get('fgaes', np.nan) for r in rows]),
         allure=np.nan_to_num(np.clip((allure - ALLURE_SCALE[0]) / ALLURE_SCALE[1], 0, 3)),
         edited=np.array([r['edited'] for r in rows], float),
-        rated=np.array([(max(r['rating'], 0) - 2.5) / 2.5 if r['rating'] is not None else 0 for r in rows]),
+        rated=np.array([(max(v, 0) - 2.5) / 2.5 if v is not None else 0 for v in eff_rating]),
         blink=-np.clip((EYES_SHUT - eyes) / EYES_SHUT, 0, 1),
-        dark_face=-np.nan_to_num(np.clip((DARK_FACE - flum) / 40, 0, 1)))
+        dark_face=-np.nan_to_num(np.clip((DARK_FACE - flum) / 40, 0, 1)),
+        smile=smile_bonus,
+        non_photo=-np.array([bool(r.get('non_photo')) for r in rows], float))
 
 
 def score(rows, taste=None):
     """r['score'] = sum(W[term] * term) + W['taste'] * z(taste), the taste model's predictions if given."""
-    s = sum(W.get(k, 0.0) * v for k, v in score_terms(rows).items())
+    terms = score_terms(rows)
+    s = sum(W.get(k, 0.0) * v for k, v in terms.items())
+    zt = None
     if taste is not None:
-        s += W['taste'] * z(taste)
+        zt = z(taste)
+        s += W['taste'] * zt
         pct = 100 * (np.argsort(np.argsort(-np.asarray(taste))) + 1) / len(rows)  # 1 = your likeliest keeper
         for r, p in zip(rows, pct):
             r['taste'] = float(p)
-    for r, v in zip(rows, s):
+    for i, (r, v) in enumerate(zip(rows, s)):
         r['score'] = float(v)
+        # Compact weighted breakdown for the review UI ("why did this frame win?").
+        parts = {k: round(float(W.get(k, 0.0) * vals[i]), 2) for k, vals in terms.items()
+                 if W.get(k, 0.0) and abs(float(W.get(k, 0.0) * vals[i])) >= 0.05}
+        if zt is not None and W.get('taste'):
+            parts['taste'] = round(float(W['taste'] * zt[i]), 2)
+        r['parts'] = parts
 
 
 def scene_order(rows):
@@ -810,34 +1108,100 @@ def scene_order(rows):
     return sorted(by_scene.values(), key=lambda g: -g[0]['score'])
 
 
-def candidates(order, cap):
-    """What the VLM judges: every scene's best frame first (so no cluster is dropped on the
-    aesthetic scores alone), then the other frames by score, up to cap. order: scenes, best first,
-    each sorted best frame first."""
-    rest = sorted((r for g in order for r in g[1:]), key=lambda r: -r['score'])
-    return ([g[0] for g in order] + rest)[:cap]
+def candidates(order, cap, alt_margin=None):
+    """What the VLM judges: every scene's best frame first (including 1-image scenes), then competitive
+    burst alternates before distant burst rejects, up to cap.
+
+    When len(order) > cap (huge 2k-5k shoots), reserves up to 20% of cap for close-call runner-up burst
+    frames (g[1]) of the top scenes so bursts still get VLM eye/expression tie-breaking, while allocating
+    hero slots proportionally across outings (events) so quiet outings aren't starved."""
+    if not order or cap <= 0:
+        return []
+    scores = np.array([g[0]['score'] for g in order], float)
+    sd = float(scores.std()) or 1.0
+    if len(order) <= cap:
+        heroes = [g[0] for g in order]
+        close, far = [], []
+        for g in order:
+            hero = g[0]
+            hero_flagged = shut_eyes_basis(hero) < EYES_SHUT or (subject_lum(hero) or 255) < 50
+            for idx_in_scene, r in enumerate(g[1:], 1):
+                is_close = (alt_margin is None) or (
+                    idx_in_scene <= 2 and (hero_flagged or (hero['score'] - r['score']) <= alt_margin * sd))
+                (close if is_close else far).append(r)
+        close.sort(key=lambda r: -r['score'])
+        if alt_margin is not None:  # skip clearly hopeless burst frames to save VLM time
+            return (heroes + close)[:cap]
+        far.sort(key=lambda r: -r['score'])
+        return (heroes + close + far)[:cap]
+
+    # Huge shoot (more scenes than VLM cap): reserve up to 20% for close-call g[1] burst alternates
+    # and spread hero slots across outings so quiet outings keep fair representation.
+    alt_cap = min(cap // 5, sum(1 for g in order if len(g) > 1))
+    hero_cap = cap - alt_cap
+    by_ev = {}
+    for g in order:
+        by_ev.setdefault(g[0].get('event', 0), []).append(g)
+    roots = {e: np.sqrt(len(gs)) for e, gs in by_ev.items()}
+    rsum = sum(roots.values()) or 1.0
+    chosen_groups, taken = [], set()
+    for e, gs in by_ev.items():
+        q = min(len(gs), max(1, int(round(hero_cap * roots[e] / rsum))))
+        for g in gs[:q]:
+            chosen_groups.append(g)
+            taken.add(id(g))
+    for g in order:  # top up remaining hero slots by global score
+        if len(chosen_groups) >= hero_cap:
+            break
+        if id(g) not in taken:
+            chosen_groups.append(g)
+            taken.add(id(g))
+    chosen_groups.sort(key=lambda g: -g[0]['score'])
+    chosen_groups = chosen_groups[:hero_cap]
+    heroes = [g[0] for g in chosen_groups]
+    close_alts = []
+    margin = (alt_margin if alt_margin is not None else 1.2) * sd
+    for g in chosen_groups:
+        if len(g) > 1:
+            hero = g[0]
+            hero_flagged = shut_eyes_basis(hero) < EYES_SHUT or (subject_lum(hero) or 255) < 50
+            if hero_flagged or (hero['score'] - g[1]['score']) <= margin:
+                close_alts.append(g[1])
+    close_alts.sort(key=lambda r: -r['score'])
+    picked_alts = close_alts[:alt_cap]
+    # Backfill any unused alt slots with remaining unjudged scene heroes so cap is fully utilized.
+    rem = cap - len(heroes) - len(picked_alts)
+    if rem > 0:
+        used_g = {id(g) for g in chosen_groups}
+        extra_heroes = [g[0] for g in order if id(g) not in used_g][:rem]
+        heroes = heroes + extra_heroes
+    return (heroes + picked_alts)[:cap]
 
 
-def select(cands, topk):
+def parse_topk(spec, n_total, n_heroes):
+    """Parse --topk: None (smart sublinear default), '0' (one per scene), integer '50', or percent '25%'.
+    Percent applies to distinct scenes (n_heroes), so bursty shoots aren't inflated."""
+    if spec is None:
+        # Preserves ~50% up to 500 photos (234->117, 500->250), then grows sublinearly (1000->333, 3000->450).
+        auto = max(20, -(-n_total // 2)) if n_total <= 500 else min(450, 250 + (n_total - 500) // 6)
+        return min(n_heroes, auto) if n_heroes else auto
+    s = str(spec).strip()
+    if s.endswith('%'):
+        pct = float(s[:-1])
+        if pct <= 0 or pct > 100:
+            raise ValueError(f'--topk percentage must be in (0, 100] (got {spec})')
+        return max(1, min(n_heroes or 1, round((n_heroes or n_total) * pct / 100.0)))
+    v = int(s)
+    if v < 0:
+        raise ValueError(f'--topk must be >= 0 (got {spec})')
+    return v
+
+
+def select(cands, topk, diversity=1.0):
     """Greedy top-K: score minus redundancy (MMR on SigLIP) under per-event quotas (~sqrt of size).
-
-    Redundancy: the nearest pick costs (sim - NEAR_SIM) / NEAR_SPREAD score spreads; on top, every pick
-    from the same session (sim > SESSION_SIM) adds (sim - SESSION_SIM) / SESSION_K, so the fifth frame of
-    one portrait session pays for all four before it. SESSION_K 0.3, not 0.1: at 0.1 the stack left out
-    the fire performer's 6th distinct move at +17 (spreads above the mean) while keeping an eggplant mascot
-    at -9; four different shots of someone interesting beat two weaker shots of two people (Cyprus ComicCon:
-    170 -> 198 picks of 232 asked, fire show 8 -> 14 frames, 2 picks dropped). A similar pick shot more than 10 minutes away
-    (REVISIT_GAP) costs half: picking the best of a burst or session is the point, but the same cosplayer
-    met again later is often a new keeper (Icon 2026 day 3: 91 -> 93 of my 117 picks; 0.3-0.6 all give
-    93). Only same-session picks stack: at a con, a red-carpet shot resembles dozens of other red-carpet
-    picks at 0.65-0.75, and summing all of those stopped Icon 2026 day 3 at 89 of 110 while leaving out a
-    third of what was worth sharing. Near-duplicates (DUP_SIM) shot at different times (same torii gate,
-    twice) are skipped outright.
-
-    Stops short of topk once the best remaining candidate, penalties included, is more than STOP_SD (1.5)
-    spreads below the average: a small folder yields fewer picks rather than padding with repeats.
-    (At 1.0 it also cut decent distinct photos whenever one strong session lifted the average.)
-    """
+    diversity: multiplier on the MMR redundancy penalty (1.0 = default; >1 more diverse, <1 tighter)."""
+    if not cands:
+        return []
     if not topk:  # one per scene, everything
         return sorted(cands, key=lambda r: -r['final'])
     ev = np.bincount([r['event'] for r in cands])
@@ -851,11 +1215,12 @@ def select(cands, topk):
     near, stack = np.zeros(len(cands)), np.zeros(len(cands))
     finals = np.array([r['final'] for r in cands])
     unit, floor = finals.std() or 1.0, finals.mean() - STOP_SD * finals.std()
+    div = max(0.0, float(diversity))
     while len(out) < topk:
         left = [r for r in left if maxsim[idx[id(r)]] < DUP_SIM]
         if not left:
             break
-        adj = lambda r: r['final'] - unit * (near[idx[id(r)]] + stack[idx[id(r)]])
+        adj = lambda r: r['final'] - unit * div * (near[idx[id(r)]] + stack[idx[id(r)]])
         good = [r for r in left if adj(r) >= floor] or ([] if out else left)
         if not good:
             break
@@ -871,6 +1236,57 @@ def select(cands, topk):
         near = np.maximum(near, w * np.maximum(0.0, sim - NEAR_SIM) / NEAR_SPREAD)
         stack += w * np.maximum(0.0, sim - SESSION_SIM) / SESSION_K
     return out
+
+
+def find_close_calls(order, picks, max_gap=0.20, pareto_gap=0.45):
+    """Identify hard-to-pick burst alternates: returns [(hero, runner_up, reason), ...] in pick rank order.
+    Marks qualifying runner-ups with r['close_call'] = True for the review UI (even if --burst-ties is off)."""
+    if not picks:
+        return []
+    # Measure score spread across all scene heroes (not just the tight top picks), with a sensible floor.
+    all_finals = np.array([g[0]['final'] for g in order if g and 'final' in g[0]], float)
+    unit = max(float(all_finals.std()) if len(all_finals) > 1 else 1.0, 0.75)
+    by_scene = {g[0]['scene']: g for g in order if g}
+    out = []
+    for hero in sorted(picks, key=lambda r: r.get('rank', 10**9)):
+        g = by_scene.get(hero['scene'], [])
+        alts = [r for r in g if r is not hero and not rejected(r)
+                and shut_eyes_basis(r) >= EYES_SHUT and r.get('vlm', {}).get('awkward', 0) <= 0.8]
+        if not alts:
+            continue
+        best_alt = max(alts, key=lambda r: r['final'])
+        gap = hero['final'] - best_alt['final']
+        reason = None
+        if gap <= max_gap * unit:
+            reason = 'score tie'
+        elif gap <= pareto_gap * unit:
+            # Pareto-incomparable: runner-up clearly wins on expression, VLM striking/rating, or eye sharpness.
+            h_sm, a_sm = hero.get('smile') or 0.0, best_alt.get('smile') or 0.0
+            hv, av = hero.get('vlm') or {}, best_alt.get('vlm') or {}
+            if a_sm - h_sm >= 0.25:
+                reason = 'better smile'
+            elif (av.get('striking', 0) - hv.get('striking', 0)) >= 0.25 or (av.get('rating', 0) - hv.get('rating', 0)) >= 0.35:
+                reason = 'stronger VLM appeal'
+            elif (best_alt.get('eye_focus') or 0) > max(0.15, 1.8 * (hero.get('eye_focus') or 0)):
+                reason = 'sharper eyes'
+        if reason:
+            best_alt['close_call'] = True
+            hero['close_call'] = True
+            out.append((hero, best_alt, reason))
+    return out
+
+
+def apply_burst_ties(order, picks, max_share=0.15):
+    """When --burst-ties is enabled, keep the runner-up alongside the hero for hard-to-pick bursts
+    (labelled rank a/b, e.g. 007a_... and 007b_...), capped at max_share of picks."""
+    ties = find_close_calls(order, picks)
+    cap = max(2, round(len(picks) * max_share)) if picks else 0
+    added = []
+    for hero, alt, _ in ties[:cap]:
+        hero['tie'] = 'a'
+        alt['pick'], alt['rank'], alt['tie'] = True, hero['rank'], 'b'
+        added.append(alt)
+    return added
 
 
 # ---------------------------------------------------------------- taste model
@@ -915,7 +1331,9 @@ def taste_inputs(F, bundle):
     person crop), and scalars minus the colour stats an edit moves -- centred on this run."""
     names = bundle['scal_names']
     C, _ = taste_scalars(F['scal'][:, [SCAL.index(k) for k in names]], bundle['scal_median'], names)
-    C = np.delete(C, [names.index(k) for k in COLOUR], 1)
+    drop_cols = [names.index(k) for k in COLOUR if k in names]
+    if drop_cols:
+        C = np.delete(C, drop_cols, 1)
     parts = [bundle['pca'].transform(F['emb']), F['gsim']]
     if 'traits' in bundle.get('blocks', ()):
         parts.append(F['tsim'])
@@ -926,9 +1344,18 @@ def taste_inputs(F, bundle):
 
 
 def taste_predict(bundle, rows):
-    """The taste model's score per photo (a classifier's decision_function, a LightGBM ranker's predict)."""
+    """The taste model's score per photo (a classifier's decision_function, a LightGBM ranker's predict),
+    optionally blended with a v5 full-1152-dim linear SigLIP probe."""
+    F = taste_features(rows)
     m = bundle['model']
-    return (m.decision_function if hasattr(m, 'decision_function') else m.predict)(taste_inputs(taste_features(rows), bundle))
+    pred = (m.decision_function if hasattr(m, 'decision_function') else m.predict)(taste_inputs(F, bundle))
+    lp = bundle.get('linear_probe')
+    blend = float(bundle.get('probe_blend', 0.0))
+    if lp is not None and blend > 0.0:
+        emb_c = F['emb'] - F['emb'].mean(0, keepdims=True)
+        lp_pred = (lp.decision_function if hasattr(lp, 'decision_function') else lp.predict)(emb_c)
+        return (1.0 - blend) * z(pred) + blend * z(lp_pred)
+    return pred
 
 
 def adopt(bundle):
@@ -948,7 +1375,7 @@ def load_taste_model():
     try:
         with open(TASTE_MODEL, 'rb') as f:
             bundle = pickle.load(f)
-        return bundle if bundle['spec'].get('version') == 4 else None  # older: retrain with train_taste.py
+        return bundle if bundle['spec'].get('version') in (4, 5) else None  # older: retrain with train_taste.py
     except (OSError, pickle.UnpicklingError, EOFError, AttributeError, ImportError, KeyError):
         return None
 
@@ -1071,9 +1498,11 @@ def parse_caption(text):
 
 
 def upright(path, side):
-    """The photo, rotated upright, fitted in side x side; JPEG DCT scaling does most of the shrinking."""
+    """The photo, rotated upright, fitted in side x side; aspect-aware JPEG DCT scaling avoids 4x over-decode."""
     with open_image(path) as im:
-        im.draft('RGB', (side, side))
+        s = side / max(im.size)
+        if s < 1:
+            im.draft('RGB', (max(1, round(im.width * s)), max(1, round(im.height * s))))
         im = ImageOps.exif_transpose(im).convert('RGB')
     im.thumbnail((side, side))
     return im
@@ -1105,16 +1534,30 @@ def vlm_score(vlm, cands):
 
 
 def vlm_terms(cands):
-    """z(rating), and each probe centred over the photos it applies to (0 elsewhere). Raw P(yes) is biased
-    per question, so each is centred -- but not scaled: a probe that says 'no' to everything must stay
-    silent, not have its noise amplified."""
-    t = {'vlm': z([r['vlm']['rating'] for r in cands])}
+    """z(rating), and each probe centred over one lead frame per judged scene (so big bursts don't skew
+    the mean/std). Raw P(yes) is biased per question, so each is centred -- not scaled."""
+    if not cands:
+        return dict(vlm=np.array([]), **{f'probe_{n}': np.array([]) for n, _, _, _ in PROBES})
+    # Pick one lead frame per scene (highest pre-VLM score, or first seen) for unbiased reference stats.
+    lead_idx = {}
+    for i, r in enumerate(cands):
+        sc = r.get('scene')
+        if sc is None:
+            lead_idx[('__row__', i)] = i
+        elif sc not in lead_idx or r.get('score', 0.0) > cands[lead_idx[sc]].get('score', 0.0):
+            lead_idx[sc] = i
+    leads = sorted(lead_idx.values())
+    raw_r = np.array([r['vlm']['rating'] for r in cands], float)
+    ref_r = raw_r[leads]
+    rm, rs = (float(ref_r.mean()), float(ref_r.std())) if len(ref_r) > 1 and ref_r.std() else (0.0, 0.0)
+    t = {'vlm': (raw_r - rm) / rs if rs else z(raw_r)}
     for name, _, _, _ in PROBES:
         m = np.array([name in r['vlm'] for r in cands])
         col = np.zeros(len(cands))
         if m.sum() > 1:
-            v = np.array([r['vlm'][name] for r in cands if name in r['vlm']])
-            col[m] = v - v.mean()
+            ref_vals = [cands[i]['vlm'][name] for i in leads if name in cands[i]['vlm']]
+            mean = float(np.mean(ref_vals)) if ref_vals else float(np.mean([r['vlm'][name] for r in cands if name in r['vlm']]))
+            col[m] = np.array([r['vlm'][name] for r in cands if name in r['vlm']]) - mean
         t['probe_' + name] = col
     return t
 
@@ -1125,6 +1568,8 @@ def vlm_combine(cands):
     tot = W['vlm'] * t['vlm'] + sum(W['probe'] * w * t['probe_' + n] for n, _, _, w in PROBES)
     for r, v in zip(cands, tot):
         r['vlm_total'] = float(v)
+        if 'parts' in r:
+            r['parts']['vlm'] = round(float(v), 2)
 
 
 def flags(r):
@@ -1139,6 +1584,8 @@ def flags(r):
         out.append('eyes closed')
     if (subject_lum(r) or 255) < 50:
         out.append('dark subject')
+    if r.get('non_photo'):
+        out.append('non-photo')
     return out
 
 
@@ -1156,12 +1603,12 @@ def exiftool_exe():
 
 def run_exiftool(args, originals=False):
     """One exiftool process for many files; args are per-file commands, each ending in -execute.
-    Pixel data is never touched; -P keeps file times."""
+    Pixel data is never touched; -P keeps file times. Returns True iff exiftool ran without errors."""
     if not args:
-        return
+        return True
     exe = exiftool_exe()
     if not exe:
-        return
+        return False
     fd, argfile = tempfile.mkstemp(suffix='.args', text=True)
     with os.fdopen(fd, 'w', encoding='utf-8') as f:  # an argfile: non-ASCII paths survive, no length limit
         f.write('\n'.join(args))
@@ -1172,6 +1619,7 @@ def run_exiftool(args, originals=False):
         errs = [l for l in res.stderr.splitlines() if l.startswith('Error')]
         if errs:
             print(f'  exiftool: {len(errs)} error(s), e.g. {errs[0]}')
+        return res.returncode == 0 and not errs
     finally:
         os.remove(argfile)
 
@@ -1207,16 +1655,29 @@ def exif_rating(path, stars, prev):
     """Review-page stars into an original: only if it is unrated, or still holds `prev`, the rating picker
     wrote there -- so a mis-click can be corrected or cleared (stars=0), but your own rating stays.
     The path is also logged, so train_taste.py knows to read that folder's ratings."""
-    if is_raw(path):
-        return
+    exif_ratings_batch([(path, stars, prev)])
+
+
+def exif_ratings_batch(items):
+    """Coalesced batch version of exif_rating: [(path, stars, prev), ...] -> one exiftool process.
+    Never overwrites pre-existing user ratings (sidecar .xmp, XMP-xmp, XMP-xap, EXIF:Rating, RatingPercent)."""
+    valid = [(p, s, prev) for p, s, prev in items
+             if not is_raw(p) and not (prev is None and sidecar_rating(p) is not None)]
+    if not valid:
+        return True
     os.makedirs(CACHE_DIR, exist_ok=True)
     with open(RATED_LOG, 'a', encoding='utf-8') as f:
-        f.write(path + '\n')
-    cond = ['-userParam', f'PREV={"" if prev is None else prev}', '-if',
-            'not $XMP-xmp:Rating or ($PREV ne "" and $XMP-xmp:Rating eq $PREV)']
-    vals = ([f'-XMP-xmp:Rating={stars}', f'-XMP-microsoft:RatingPercent={[0, 1, 25, 50, 75, 99][max(stars, 0)]}']
-            if stars else ['-XMP-xmp:Rating=', '-XMP-microsoft:RatingPercent='])
-    run_exiftool([*cond, *vals, path, '-execute'], originals=True)
+        for p, _, _ in valid:
+            f.write(p + '\n')
+    args = []
+    for path, stars, prev in valid:
+        cond = ['-userParam', f'PREV={"" if prev is None else prev}', '-if',
+                '(not $XMP-xmp:Rating and not $XMP-xap:Rating and not $EXIF:Rating and not $XMP-microsoft:RatingPercent) '
+                'or ($PREV ne "" and $XMP-xmp:Rating eq $PREV)']
+        vals = ([f'-XMP-xmp:Rating={stars}', f'-XMP-microsoft:RatingPercent={[0, 1, 25, 50, 75, 99][max(stars, 0)]}']
+                if stars else ['-XMP-xmp:Rating=', '-XMP-microsoft:RatingPercent='])
+        args += [*cond, *vals, path, '-execute']
+    return run_exiftool(args, originals=True)
 
 
 # ---------------------------------------------------------------- output + review server
@@ -1288,15 +1749,15 @@ def export(src, dst, watermark, size=0):
     os.utime(dst, (st.st_atime, st.st_mtime))
 
 
-def out_name(rank, path):
-    """'007_DSC01234.JPG': rank first, so the folder sorts best first. Share copies are always JPEG."""
+def out_name(rank, path, tie=None):
+    """'007_DSC01234.JPG' (or '007a_DSC01234.JPG' for burst ties): rank first, always JPEG."""
     stem, ext = os.path.splitext(os.path.basename(path))
-    return f'{rank:03d}_{stem}{ext if ext.lower() in (".jpg", ".jpeg") else ".jpg"}'
+    return f'{rank:03d}{tie or ""}_{stem}{ext if ext.lower() in (".jpg", ".jpeg") else ".jpg"}'
 
 
 def clear_output(out_dir):
-    """Remove only the files an earlier run's picker.json lists -- anything else in the folder stays.
-    A Claude pass's agent/ goes too: its ids point into the old picker.json."""
+    """Remove only the files an earlier run's picker.json lists -- anything else in the folder stays
+    (including picker_cache.npz, which speeds up re-runs). A Claude pass's agent/ goes too."""
     shutil.rmtree(os.path.join(out_dir, 'agent'), ignore_errors=True)
     try:
         ours = [os.path.basename(p['file']) for p in load_state(out_dir)['photos'] if p.get('file')]
@@ -1311,7 +1772,8 @@ def clear_output(out_dir):
 
 def write_captions(out_dir, photos):
     """captions.txt mirrors the output folder: one line per copy that has a caption, in rank order."""
-    rows = sorted((p for p in photos if p.get('file') and p.get('caption')), key=lambda p: p['rank'])
+    rows = sorted((p for p in photos if p.get('file') and p.get('caption')),
+                  key=lambda p: (p.get('rank', 10**9), p.get('tie') or ''))
     path = os.path.join(out_dir, 'captions.txt')
     if not rows:
         with contextlib.suppress(OSError):
@@ -1323,8 +1785,9 @@ def write_captions(out_dir, photos):
 
 def public(r):
     keep = ('path', 'file', 'scene', 'event', 'genre', 'score', 'final', 'aesthetic', 'nima', 'musiq', 'fgaes', 'allure', 'taste', 'rating',
-            'stars', 'caption', 'keywords', 'written', 'rated', 'flags', 'vlm', 'pick', 'rank', 'time', 'n_scene',
-            'n_main', 'smile', 'eyes_open', 'eyes_open_min', 'eyes_open_med', 'n_eyes')
+            'stars', 'caption', 'keywords', 'written', 'rated', 'flags', 'vlm', 'pick', 'rank', 'tie', 'close_call',
+            'time', 'n_scene', 'n_main', 'smile', 'eyes_open', 'eyes_open_min', 'eyes_open_med', 'n_eyes',
+            'face_box_norm', 'parts', 'non_photo')
     return {k: None if isinstance(r[k], float) and not np.isfinite(r[k]) else r[k] for k in keep if k in r}
 
 
@@ -1348,7 +1811,7 @@ def mirror(out_dir, state, tag_originals):
     only changed rank is renamed; new ones are exported in parallel (a failure skips that photo, keeps the
     rest); a caption that changed since picker last wrote it is written again (see exiftool)."""
     photos, wm, size = state['photos'], state.get('watermark', ''), state.get('size', 0)
-    want = [out_name(p['rank'], p['path']) if kept(p) else None for p in photos]
+    want = [out_name(p['rank'], p['path'], p.get('tie')) if kept(p) else None for p in photos]
     moves = []
     for p, w in zip(photos, want):
         f = p.get('file') and os.path.basename(p['file'])
@@ -1407,13 +1870,143 @@ def thumb(path):
     return b.getvalue()
 
 
+def _relabel_scene_ties(same):
+    """Keep tie suffixes ('a','b','c'...) clean when a scene has 1 vs 2+ kept (non-rejected) picks."""
+    picked = sorted([q for q in same if kept(q)], key=lambda q: (q.get('tie') or 'z', -q.get('final', 0.0)))
+    if len(picked) <= 1:
+        for q in same:
+            q.pop('tie', None)
+    else:
+        rank = min(q.get('rank', 10**9) for q in picked)
+        for idx_, q in enumerate(picked):
+            q['rank'] = rank
+            q['tie'] = chr(ord('a') + min(idx_, 25))
+        kept_ids = {id(q) for q in picked}
+        for q in same:
+            if id(q) not in kept_ids:
+                q.pop('tie', None)
+
+
+def _load_embs_for_state(out_dir, photos):
+    """Load embeddings from <out_dir>/picker_cache.npz matching ALL state['photos'], for live /api/reselect."""
+    cache_path = os.path.join(out_dir, FEATURE_CACHE)
+    if not os.path.isfile(cache_path):
+        return None
+    try:
+        with np.load(cache_path, allow_pickle=False) as zf:
+            meta = json.loads(bytes(zf['index_json'].tolist()).decode('utf-8'))
+            emb = zf['emb']
+            by_norm = {e['norm']: emb[i].astype(np.float32) for i, e in enumerate(meta.get('entries', []))}
+        out = {}
+        for i, p in enumerate(photos):
+            e = by_norm.get(os.path.normcase(p['path']))
+            if e is not None:
+                out[i] = e
+        return out if len(out) == len(photos) else None
+    except Exception:
+        return None
+
+
+def _run_reselect(photos, embs, topk_spec, diversity=1.0, burst_ties=False):
+    """Run select() (+ optional burst ties) on state photos using cached embeddings.
+    Returns (picks_list, close_call_ids)."""
+    by_scene = {}
+    for i, p in enumerate(photos):
+        if i in embs:
+            row = dict(p, _idx=i, emb=embs[i])
+            row.pop('close_call', None)
+            by_scene.setdefault(p['scene'], []).append(row)
+    order = []
+    for g in by_scene.values():
+        g.sort(key=lambda r: -r.get('final', 0.0))
+        order.append(g)
+    order.sort(key=lambda g: -g[0].get('final', 0.0))
+    heroes = [max(c, key=lambda r: r.get('final', 0.0)) for g in order if (c := [r for r in g if not rejected(r)])]
+    k = parse_topk(topk_spec, len(photos), len(heroes))
+    picks = select(heroes, k, diversity=diversity)
+    for r in heroes:
+        r['pick'] = False
+        r.pop('rank', None)
+        r.pop('tie', None)
+    for rank, r in enumerate(picks, 1):
+        r['pick'], r['rank'] = True, rank
+    extra = apply_burst_ties(order, picks) if burst_ties else []
+    if not burst_ties:
+        find_close_calls(order, picks)
+    cc_ids = {r['_idx'] for g in order for r in g if r.get('close_call')}
+    selected = sorted(picks + extra, key=lambda r: (r['rank'], r.get('tie') or ''))
+    return [dict(id=r['_idx'], rank=r['rank'], tie=r.get('tie')) for r in selected], cc_ids
+
+
 def serve(out_dir, write_meta=False):
-    """Local-only review server: thumbnails on the fly (nothing cached on disk). Stars and rejects go
-    into the originals' rating (see exif_rating), where the next train_taste.py run learns from them."""
+    """Local-only review server: thumbnails on the fly, async coalesced disk/ExifTool sync (instant keypresses),
+    and live Top-K/diversity re-selection from <out_dir>/picker_cache.npz."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     state = load_state(out_dir)
     photos = state['photos']
+    embs = _load_embs_for_state(out_dir, photos)
+    state_lock = threading.Lock()
+    sync_cond = threading.Condition(state_lock)
+    sync_state = dict(rev=0, dirty=False, busy=False, stop=False, pending_ratings={}, in_flight_ratings=set())
+
+    def sync_worker():
+        while True:
+            with sync_cond:
+                while not sync_state['dirty'] and not sync_state['pending_ratings'] and not sync_state['stop']:
+                    sync_cond.wait()
+                if not sync_state['dirty'] and not sync_state['pending_ratings'] and sync_state['stop']:
+                    return
+                batch_ratings = []
+                for idx_, stars_ in list(sync_state['pending_ratings'].items()):
+                    p = photos[idx_]
+                    # Guard against overwriting a pre-existing user rating (e.g., from .xmp sidecar or file).
+                    if p.get('rating') is not None and p.get('rated') is None:
+                        continue
+                    batch_ratings.append((idx_, p['path'], stars_, p.get('rated')))
+                sync_state['pending_ratings'].clear()
+                sync_state['in_flight_ratings'] = {idx_ for idx_, _, _, _ in batch_ratings}
+                sync_state['dirty'] = False
+                sync_state['busy'] = True
+                snap = dict(watermark=state.get('watermark', ''), size=state.get('size', 0),
+                            photos=[dict(p) for p in photos])
+            # Run ExifTool & JPEG exports outside state_lock so browser keypresses never block.
+            rated_ok = False
+            if write_meta and batch_ratings:
+                try:
+                    rated_ok = bool(exif_ratings_batch([(path, s, prev) for _, path, s, prev in batch_ratings]))
+                except Exception as e:
+                    print(f'  review exiftool sync error: {e}')
+            try:
+                mirror(out_dir, snap, write_meta)
+            except Exception as e:
+                print(f'  review mirror sync error: {e}')
+            with sync_cond:
+                for p_live, p_snap in zip(photos, snap['photos']):
+                    p_live['file'] = p_snap.get('file')
+                    if p_snap.get('written') is not None:
+                        p_live['written'] = p_snap['written']
+                if rated_ok:
+                    for idx_, _, stars_, _ in batch_ratings:
+                        photos[idx_]['rated'] = stars_ or None
+                sync_state['in_flight_ratings'] = set()
+                save_state(out_dir, state)
+                sync_state['busy'] = False
+
+    worker = threading.Thread(target=sync_worker, daemon=True)
+    worker.start()
+
+    def queue_rating_locked(i, stars):
+        p = photos[i]
+        if not write_meta:
+            return
+        if stars or p.get('rated') is not None or i in sync_state['pending_ratings'] or i in sync_state['in_flight_ratings']:
+            sync_state['pending_ratings'][i] = stars
+
+    def state_payload():
+        return dict(state, rev=sync_state['rev'],
+                    syncing=bool(sync_state['busy'] or sync_state['dirty'] or sync_state['pending_ratings']),
+                    has_cache=embs is not None)
 
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -1439,7 +2032,14 @@ def serve(out_dir, write_meta=False):
                 with open(os.path.join(HERE, 'review.html'), 'rb') as f:
                     return self._send(f.read(), 'text/html; charset=utf-8')
             if self.path == '/api/state':
-                return self._send(json.dumps(state).encode(), 'application/json')
+                with state_lock:
+                    return self._send(json.dumps(state_payload()).encode(), 'application/json')
+            if self.path == '/api/status':
+                with state_lock:
+                    return self._send(json.dumps(dict(
+                        rev=sync_state['rev'],
+                        syncing=bool(sync_state['busy'] or sync_state['dirty'] or sync_state['pending_ratings']),
+                    )).encode(), 'application/json')
             if m and int(m.group(2)) < len(photos):
                 p = photos[int(m.group(2))]['path']
                 if m.group(1) == 'thumb':
@@ -1459,47 +2059,198 @@ def serve(out_dir, write_meta=False):
                 return self.send_error(403)
             try:
                 req = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))))
+                if not isinstance(req, dict):
+                    return self.send_error(400)
+            except (ValueError, TypeError):
+                return self.send_error(400)
+
+            if self.path == '/api/reselect':
+                if embs is None:
+                    return self.send_error(409, 'Feature cache not available for live re-selection')
+                try:
+                    topk_spec = req.get('topk')
+                    diversity = float(req.get('diversity', 1.0))
+                    bties = bool(req.get('burst_ties', False))
+                    do_apply = bool(req.get('apply', False))
+                    with state_lock:
+                        sel, cc_ids = _run_reselect(photos, embs, topk_spec, diversity=diversity, burst_ties=bties)
+                        if not do_apply:
+                            return self._send(json.dumps(dict(picks=sel, count=len(sel))).encode(), 'application/json')
+                        for idx_, q in enumerate(photos):
+                            q['pick'] = False
+                            q.pop('rank', None)
+                            q.pop('tie', None)
+                            if idx_ in cc_ids:
+                                q['close_call'] = True
+                            else:
+                                q.pop('close_call', None)
+                        for item in sel:
+                            q = photos[item['id']]
+                            q['pick'], q['rank'] = True, item['rank']
+                            if item.get('tie'):
+                                q['tie'] = item['tie']
+                        sync_state['rev'] += 1
+                        sync_state['dirty'] = True
+                        sync_cond.notify()
+                        return self._send(json.dumps(state_payload()).encode(), 'application/json')
+                except (ValueError, TypeError):
+                    return self.send_error(400)
+
+            if self.path == '/api/export-subset':
+                try:
+                    count = max(1, int(req.get('count', 25)))
+                    size = max(0, int(req.get('size', 2160)))
+                except (ValueError, TypeError):
+                    return self.send_error(400)
+                with state_lock:
+                    wm = state.get('watermark', '')
+                    picks_sorted = sorted([dict(q) for q in photos if kept(q)],
+                                          key=lambda q: (q.get('rank', 10**9), q.get('tie') or ''))[:count]
+                if not picks_sorted:
+                    return self.send_error(400, 'No kept picks to export')
+                sub_dir = os.path.join(os.path.dirname(out_dir),
+                                       f'{os.path.basename(out_dir)} - top {len(picks_sorted)}' + (f' ({size}px)' if size else ''))
+                os.makedirs(sub_dir, exist_ok=True)
+                # Remove only prior subset rank-named JPEGs we created so stale ranks don't mix.
+                for old_f in os.listdir(sub_dir):
+                    if re.match(r'^\d{3}[a-z]?_.*\.jpe?g$', old_f, re.I):
+                        with contextlib.suppress(OSError):
+                            os.remove(os.path.join(sub_dir, old_f))
+                exported = [0]
+                def _exp(item):
+                    r_idx, q = item
+                    dst = os.path.join(sub_dir, out_name(r_idx, q['path']))
+                    try:
+                        export(q['path'], dst, wm, size)
+                        exported[0] += 1
+                    except Exception as e:
+                        print(f'  subset export skipped {os.path.basename(q["path"])}: {e}')
+                with ThreadPoolExecutor(min(8, os.cpu_count() or 4)) as ex:
+                    list(ex.map(_exp, enumerate(picks_sorted, 1)))
+                return self._send(json.dumps(dict(dir=sub_dir, count=exported[0])).encode(), 'application/json')
+
+            if self.path == '/api/undo':
+                patch = req.get('patch')
+                if not isinstance(patch, list):
+                    return self.send_error(400)
+                try:
+                    validated = []
+                    for item in patch:
+                        if not isinstance(item, dict):
+                            return self.send_error(400)
+                        i = int(item['id'])
+                        if not 0 <= i < len(photos):
+                            return self.send_error(400)
+                        st_v = item.get('stars')
+                        if st_v is not None:
+                            st_v = int(st_v)
+                            if st_v not in range(-1, 6):
+                                return self.send_error(400)
+                        rk_v = int(item['rank']) if item.get('rank') is not None else None
+                        validated.append((i, bool(item.get('pick', False)), rk_v,
+                                          str(item['tie']) if item.get('tie') else None, st_v))
+                except (KeyError, ValueError, TypeError):
+                    return self.send_error(400)
+                with state_lock:
+                    touched_scenes = set()
+                    for i, pick_v, rk_v, tie_v, st_v in validated:
+                        q = photos[i]
+                        touched_scenes.add(q['scene'])
+                        q['pick'] = pick_v
+                        if rk_v is not None:
+                            q['rank'] = rk_v
+                        else:
+                            q.pop('rank', None)
+                        if tie_v:
+                            q['tie'] = tie_v
+                        else:
+                            q.pop('tie', None)
+                        old_s = q.get('stars')
+                        q['stars'] = st_v or None
+                        if old_s != q['stars']:
+                            queue_rating_locked(i, q['stars'] or 0)
+                    for sc in touched_scenes:
+                        _relabel_scene_ties([q for q in photos if q['scene'] == sc])
+                    sync_state['rev'] += 1
+                    sync_state['dirty'] = True
+                    sync_cond.notify()
+                    return self._send(json.dumps(state_payload()).encode(), 'application/json')
+
+            try:
                 i = int(req['id'])
                 p = photos[i]
                 stars = int(req.get('stars', 0))
             except (ValueError, KeyError, IndexError, TypeError, AttributeError):
                 return self.send_error(400)
-            same = [q for q in photos if q['scene'] == p['scene']]
-            if self.path == '/api/rate':  # stars 1-5, -1 reject, 0 clear
-                if stars not in range(-1, 6):
-                    return self.send_error(400)
-                p['stars'] = stars or None
-                if write_meta and (stars or p.get('rated') is not None):  # -1 = Lightroom's reject
-                    exif_rating(p['path'], stars, p.get('rated'))  # the next training run reads both
-                    p['rated'] = stars or None
-            elif self.path == '/api/hero':  # swap this frame in as the scene's pick
-                old = next((q for q in same if q.get('pick')), None)
-                if old is p:
-                    return self._send(json.dumps(state).encode(), 'application/json')
-                if old is None:  # promoting a near miss: it joins the end of the ranking
-                    p['pick'], p['rank'] = True, 1 + max((q.get('rank', 0) for q in photos), default=0)
+
+            with state_lock:
+                same = [q for q in photos if q['scene'] == p['scene']]
+                if self.path == '/api/rate':  # stars 1-5, -1 reject, 0 clear
+                    if stars not in range(-1, 6):
+                        return self.send_error(400)
+                    p['stars'] = stars or None
+                    queue_rating_locked(i, stars)
+                    _relabel_scene_ties(same)
+                elif self.path == '/api/hero':  # swap this frame in as the scene's primary pick
+                    if p.get('stars') == -1:  # promoting a rejected frame un-rejects it
+                        p['stars'] = None
+                        queue_rating_locked(i, 0)
+                    old = next((q for q in same if kept(q) and q.get('tie') in (None, 'a')), None)
+                    if old is None:
+                        old = next((q for q in same if kept(q)), None)
+                    if old is p:
+                        return self._send(json.dumps(state_payload()).encode(), 'application/json')
+                    if old is None:  # promoting a near miss: joins end of ranking
+                        p['pick'], p['rank'] = True, 1 + max((q.get('rank', 0) for q in photos), default=0)
+                    else:
+                        rank = old.pop('rank', 1 + max((q.get('rank', 0) for q in photos), default=0))
+                        old['pick'] = False
+                        p['pick'], p['rank'] = True, rank
+                        for k in ('caption', 'keywords'):
+                            if k in old and k not in p:
+                                p[k] = old[k]
+                    _relabel_scene_ties(same)
+                elif self.path == '/api/keep':  # toggle keeping this frame independently (allows 2+ per burst)
+                    want_keep = bool(req.get('keep', not kept(p)))
+                    if want_keep:
+                        if p.get('stars') == -1:
+                            p['stars'] = None
+                            queue_rating_locked(i, 0)
+                        existing = next((q for q in same if kept(q)), None)
+                        p['pick'] = True
+                        p['rank'] = existing['rank'] if existing else 1 + max((q.get('rank', 0) for q in photos), default=0)
+                        if existing:
+                            for k in ('caption', 'keywords'):
+                                if k in existing and k not in p:
+                                    p[k] = existing[k]
+                    else:
+                        p['pick'] = False
+                        p.pop('rank', None)
+                        p.pop('tie', None)
+                    _relabel_scene_ties(same)
                 else:
-                    p['pick'], p['rank'], old['pick'] = True, old.pop('rank'), False
-                    # Same scene, same content: the frame being replaced lends its caption.
-                    for k in ('caption', 'keywords'):
-                        if k in old and k not in p:
-                            p[k] = old[k]
-            else:
-                return self.send_error(404)
-            mirror(out_dir, state, write_meta)
-            save_state(out_dir, state)
-            self._send(json.dumps(state).encode(), 'application/json')
+                    return self.send_error(404)
+                sync_state['rev'] += 1
+                sync_state['dirty'] = True
+                sync_cond.notify()
+                payload = json.dumps(state_payload()).encode()
+            self._send(payload, 'application/json')
 
     srv = ThreadingHTTPServer(('127.0.0.1', 0), H)  # any free port
     port = srv.server_port
     url = f'http://127.0.0.1:{port}/'
-    print(f'\nReview at {url}  (Ctrl+C to stop; ratings save as you go)')
+    print(f'\nReview at {url}  (Ctrl+C to stop; changes sync in the background)')
     webbrowser.open(url)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
-    srv.server_close()
+    finally:
+        srv.server_close()
+        with sync_cond:
+            sync_state['stop'] = True
+            sync_cond.notify()
+        worker.join(timeout=60)
 
 
 # ---------------------------------------------------------------- main
@@ -1529,19 +2280,20 @@ def contact_sheet(photos, ids, path, cols=SHEET_COLS):
         if t:
             im.paste(t, (x + 2, y + lab + 2))
         p = photos[i]
-        draw.text((x + 4, y + 2), f'{i}  #{p["rank"]}' if kept(p) else f'{i}', font=font,
+        rank_lbl = f'#{p["rank"]}{p.get("tie") or ""}' if kept(p) else ''
+        draw.text((x + 4, y + 2), f'{i}  {rank_lbl}' if rank_lbl else f'{i}', font=font,
                   fill=(255, 220, 0) if kept(p) else (225, 225, 225))
     im.save(path, quality=85)
     return im.size
 
 
-def agent_pack(out_dir):
-    """What an optional Claude pass reads instead of the photos: agent/manifest.tsv and numbered sheets.
+def agent_pack(out_dir, max_bench=0):
+    """What an optional LLM pass reads instead of the photos: agent/manifest.tsv and numbered sheets.
 
     One row and one tile per scene: its pick(s), or else its best frame (the 'bench'); its other frames
-    are listed by id in 'alts'. Picks in shooting order, the bench best first; both split by calendar day
-    so subagents can take a day each. Photos you rejected (review page or Lightroom) are left out.
-    """
+    are listed by id in 'alts'. Picks in shooting order, the bench best first (optionally capped by
+    max_bench while still keeping high-smile/group rescue shots); both split by calendar day. Also writes
+    ties-NN.jpg (3-across closer looks) when close-call burst alternates exist."""
     photos = load_state(out_dir)['photos']
     d = os.path.join(out_dir, 'agent')
     shutil.rmtree(d, ignore_errors=True)
@@ -1565,24 +2317,43 @@ def agent_pack(out_dir):
         f.write('id\tday\ttime\tpick\tgenre\tscore\trated\tfaces\tsmile\teyes\tflags\talts\tcaption\n')
         for i, alts in rows:
             p = photos[i]
-            f.write('\t'.join([str(i), str(day[i]), f'{when[i]:%H:%M}', str(p['rank']) if kept(p) else '',
+            pick_str = f'{p["rank"]}{p.get("tie") or ""}' if kept(p) else ''
+            f.write('\t'.join([str(i), str(day[i]), f'{when[i]:%H:%M}', pick_str,
                                p['genre'], cell(p['final']), cell(p.get('stars') or p.get('rating'), '{}'),
                                cell(p.get('n_main'), '{}'), cell(p.get('smile')), cell(eyes_basis(p)),
                                ','.join(p.get('flags', [])), ','.join(map(str, alts)),
                                p.get('caption', '')]) + '\n')
-    jobs = []  # (sheet path, ids)
+    jobs = []  # (sheet path, ids, cols)
+    total_bench = sum(1 for i, _ in rows if not kept(photos[i]))
     for n in range(1, len(days) + 1):
         ids = [i for i, _ in rows if day[i] == n]
         picks = [i for i in ids if kept(photos[i])]
         bench = sorted(set(ids) - set(picks), key=lambda i: -photos[i]['final'])
+        if max_bench and total_bench > max_bench:
+            day_cap = max(1, round(max_bench * len(bench) / total_bench))
+            if len(bench) > day_cap:
+                # Keep top bench + high-smile / group-shot rescue candidates that models under-pick.
+                rescue = [i for i in bench[day_cap:]
+                          if (photos[i].get('n_main') or 0) >= 3 or (photos[i].get('smile') or 0) >= 0.6][:max(3, day_cap // 4)]
+                bench = bench[:day_cap] + rescue
         for kind, sel in (('picks', picks), ('bench', bench)):
-            jobs += [(os.path.join(d, f'{kind}-d{n}-{k // SHEET_N + 1:02d}.jpg'), sel[k:k + SHEET_N])
+            jobs += [(os.path.join(d, f'{kind}-d{n}-{k // SHEET_N + 1:02d}.jpg'), sel[k:k + SHEET_N], SHEET_COLS)
                      for k in range(0, len(sel), SHEET_N)]
-    px = sum(w * h for w, h in (contact_sheet(photos, ids, path) for path, ids in jobs))
+    # Dedicated closer-look burst tie-break sheets when close calls exist.
+    tie_ids = []
+    for ids in by_scene.values():
+        cc = [i for i in ids if photos[i].get('close_call')]
+        if len(cc) >= 2:
+            tie_ids.extend(sorted(cc, key=lambda i: (not kept(photos[i]), -photos[i]['final']))[:3])
+    for k in range(0, len(tie_ids), 9):
+        jobs.append((os.path.join(d, f'ties-{k // 9 + 1:02d}.jpg'), tie_ids[k:k + 9], 3))
+    px = sum(w * h for w, h in (contact_sheet(photos, ids, path, cols=cols) for path, ids, cols in jobs))
     n_picks = sum(kept(photos[i]) for i, _ in rows)
     manifest = os.path.getsize(os.path.join(d, 'manifest.tsv'))
+    est_tokens = int(px / 750 + manifest / 4)
     log(f'{d}: manifest.tsv ({len(rows)} scenes: {n_picks} picks, {len(rows) - n_picks} bench) + {len(jobs)} sheets; '
-        f'reading all of it is ~{(px / 750 + manifest / 4) / 1000:.0f}k tokens')  # image tokens ~ w*h/750
+        f'reading all of it is ~{est_tokens / 1000:.0f}k tokens')  # image tokens ~ w*h/750
+    return dict(dir=d, sheets=[p for p, _, _ in jobs], n_scenes=len(rows), n_picks=n_picks, est_tokens=est_tokens)
 
 
 def look(out_dir, ids):
@@ -1597,7 +2368,8 @@ def look(out_dir, ids):
 
 
 def apply_edits(out_dir, edits_path, tag_originals):
-    """Apply a Claude pass's edits.json (schema: .claude/skills/photo-roundup/SKILL.md), then remove agent/."""
+    """Apply an LLM pass's edits.json (schema: .claude/skills/photo-roundup/SKILL.md), then remove agent/.
+    Supports optional 'swap': {'old_id': new_id} to replace a hero in-place (preserving rank & caption)."""
     state = load_state(out_dir)
     photos = state['photos']
     with open(edits_path, encoding='utf-8') as f:
@@ -1608,29 +2380,39 @@ def apply_edits(out_dir, edits_path, tag_originals):
         if bad := [i for i in v if not 0 <= i < len(photos)]:
             sys.exit(f'{edits_path}: no such ids {bad}')
         return v
-    drop, add = set(ids(e.get('drop', []))), ids(e.get('add', []))
+    drop, add = set(ids(e.get('drop') or [])), ids(e.get('add') or [])
+    raw_swap = e.get('swap') or {}
+    swaps = {int(k): int(v) for k, v in (raw_swap.items() if isinstance(raw_swap, dict) else raw_swap)}
+    ids(list(swaps.keys()) + list(swaps.values()))
     if both := drop.intersection(add):
         sys.exit(f'{edits_path}: ids both dropped and added: {sorted(both)}')
-    if bad := [i for i in add if rejected(photos[i])]:
+    if bad := [i for i in add + list(swaps.values()) if rejected(photos[i])]:
         sys.exit(f'{edits_path}: rejected on the review page, not added: {bad}')
     for key, field in (('captions', 'caption'), ('keywords', 'keywords')):
-        m = e.get(key, {})
+        m = e.get(key) or {}
         for i, v in zip(ids(m), m.values()):
             photos[i][field] = v
 
-    was = sorted((i for i, p in enumerate(photos) if kept(p)), key=lambda i: photos[i]['rank'])
-    picks = [i for i in was if i not in drop] + add
-    picks = list(dict.fromkeys([i for i in ids(e.get('order', [])) if i in picks] + picks))
+    was = sorted((i for i, p in enumerate(photos) if kept(p)), key=lambda i: (photos[i]['rank'], photos[i].get('tie') or ''))
+    was_set = set(was)
+    active_swaps = {oi: ni for oi, ni in swaps.items() if oi in was_set and oi not in drop}
+    for old_i, new_i in active_swaps.items():
+        for k in ('caption', 'keywords'):
+            if k in photos[old_i] and k not in photos[new_i]:
+                photos[new_i][k] = photos[old_i][k]
+    picks = [active_swaps.get(i, i) for i in was if i not in drop] + add
+    picks = list(dict.fromkeys([i for i in ids(e.get('order') or []) if i in picks] + picks))
     for p in photos:
         p['pick'] = False
         p.pop('rank', None)
+        p.pop('tie', None)
     for r, i in enumerate(picks, 1):
         photos[i].update(pick=True, rank=r)
     mirror(out_dir, state, tag_originals)
     save_state(out_dir, state)
     shutil.rmtree(os.path.join(out_dir, 'agent'), ignore_errors=True)
     log(f'{len(picks)} picks: {len(set(was) - set(picks))} dropped, {len(set(picks) - set(was))} added, '
-        f'{len(e.get("captions", {}))} recaptioned -> {out_dir}')
+        f'{len(active_swaps)} swapped, {len(e.get("captions") or {})} recaptioned -> {out_dir}')
 
 
 def pick_folder():
@@ -1646,16 +2428,25 @@ def main():
     sys.stdout.reconfigure(errors='replace')  # Hebrew/Japanese folder names in a cp1252 console or log
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('folder', nargs='?')
-    p.add_argument('--topk', type=int, help='max picks overall (default: half the photos, at least 20 -- the author '
-                   'keeps 47-50%% of a con day -- and picker stops sooner when only weak shots or repeats are left; '
-                   '0 = one per scene)')
+    p.add_argument('--topk', type=str, default=None,
+                   help='max picks: a number (50), a share of scenes (25%%), or 0 (one per scene). '
+                        'Default: half up to 500 photos, then slower growth up to 450')
+    p.add_argument('--profile', choices=sorted(PROFILES), default='default',
+                   help='optional preset: default (tuned weights), general (turns allure bonus off), '
+                        'social (stronger appeal/smiles), landscape (no face/allure bias)')
+    p.add_argument('--burst-ties', action='store_true',
+                   help='also keep the runner-up frame (007a/007b) when two frames of a burst are too close to call')
+    p.add_argument('--diversity', type=float, default=1.0,
+                   help='how strongly repeats are penalised (default: 1.0; >1 for more variety, <1 for more shots of one subject)')
     p.add_argument('--scene-sim', type=float, default=SCENE_SIM, help='SigLIP similarity floor to stay in a scene')
     p.add_argument('--blur', type=float, default=BLUR, help='hard-reject below this focus of the sharpest '
                    'region (0 = off; never applied to intentional blur / long exposures)')
     p.add_argument('--vlm-images', type=int, default=800,
-                   help='how many photos the VLM judges (~0.25s each): every scene\'s best, then the rest by score; '
+                   help='how many photos the VLM judges (~0.25s each): scene heroes + close-call burst alternates; '
                         'the rest still compete, on score alone')
     p.add_argument('--no-vlm', action='store_true', help='skip the VLM stages (fast, no captions)')
+    p.add_argument('--no-cache', action='store_true',
+                   help='ignore/skip <out>/picker_cache.npz (cache lives only inside the output folder)')
     p.add_argument('--tag-originals', action=argparse.BooleanOptionalAction, default=True,
                    help='write caption/keywords (and review stars/rejects) into the picks\' originals, empty fields only; '
                         'pixels, file dates and existing fields are never changed (default: on; a run made with '
@@ -1665,13 +2456,21 @@ def main():
                    help='signature on the share copies, \\n for a new line (default: $PICKER_WATERMARK, else none)')
     p.add_argument('--size', type=int, default=0, metavar='PX',
                    help='long edge of the share copies (default: full size; 2160 is plenty for Instagram or a phone)')
+    p.add_argument('--sheets-max-bench', type=int, default=None, metavar='N',
+                   help='cap bench scenes on contact sheets (0 = all; default 0 for --sheets, 150 for --llm)')
+    p.add_argument('--llm-model', help='override model name for --llm (e.g. gemini-2.5-flash, claude-sonnet-4-5)')
+    p.add_argument('--llm-brief', default='', help='custom curation brief for --llm (e.g. "best travel highlights")')
+    p.add_argument('--llm-max-cost', type=float, default=2.0, help='max estimated USD for --llm before aborting')
+    p.add_argument('--yes', action='store_true', help='skip interactive confirmation prompts (e.g. for --llm)')
     mode = p.add_mutually_exclusive_group()  # instead of a new run, work on an earlier one
     mode.add_argument('--review', action='store_true', help="reopen an earlier run's review page")
     mode.add_argument('--sheets', nargs='?', const=[], metavar='IDS', type=lambda v: [int(i) for i in v.split(',')],
-                      help='optional Claude pass: write <out>/agent/ (manifest.tsv + numbered contact sheets); '
+                      help='optional LLM pass: write <out>/agent/ (manifest.tsv + numbered contact sheets); '
                            'with ids, e.g. 12,40,41, a larger look at just those')
-    mode.add_argument('--apply', metavar='EDITS_JSON', help="apply a Claude pass's edits, then remove <out>/agent/ "
+    mode.add_argument('--apply', metavar='EDITS_JSON', help="apply an LLM pass's edits, then remove <out>/agent/ "
                       '(schema: .claude/skills/photo-roundup/SKILL.md)')
+    mode.add_argument('--llm', choices=('gemini', 'claude', 'openai'),
+                      help='run an automated commercial VLM second pass on an earlier run (requires API key env var)')
     mode.add_argument('--demo', action='store_true', help='self-check (no GPU or models needed); prints ok')
     a = p.parse_args()
     if a.demo:
@@ -1681,7 +2480,7 @@ def main():
     if not folder or not os.path.isdir(folder):
         sys.exit(f'Not a folder: {folder}' if folder else 'No folder selected (usage: uv run picker.py <folder>).')
     out_dir = os.path.abspath(a.out or default_out(folder))
-    earlier = a.review or a.sheets is not None or a.apply
+    earlier = a.review or a.sheets is not None or a.apply or a.llm
     if earlier and not os.path.exists(os.path.join(out_dir, 'picker.json')):
         sys.exit(f'No earlier run in {out_dir}: run picker on the folder first (or pass that run\'s --out).')
     if earlier:  # a run made with --no-tag-originals stays hands-off
@@ -1689,30 +2488,38 @@ def main():
     if a.review:
         return serve(out_dir, write_meta=a.tag_originals)
     if a.sheets is not None:
-        return look(out_dir, a.sheets) if a.sheets else agent_pack(out_dir)
+        return look(out_dir, a.sheets) if a.sheets else agent_pack(out_dir, max_bench=a.sheets_max_bench or 0)
     if a.apply:
         return apply_edits(out_dir, a.apply, a.tag_originals)
+    if a.llm:
+        import llm_roundup
+        mb = 150 if a.sheets_max_bench is None else a.sheets_max_bench
+        return llm_roundup.run(out_dir, provider=a.llm, model=a.llm_model, brief=a.llm_brief,
+                               max_bench=mb, max_cost=a.llm_max_cost,
+                               yes=a.yes, tag_originals=a.tag_originals)
     src = os.path.abspath(folder)
     with contextlib.suppress(ValueError):  # different drives (D: photos, C: Desktop) can't nest
         if os.path.commonpath([src, out_dir]) in (src, out_dir):
             sys.exit(f'Output folder must be outside the photo folder (and not contain it): {out_dir}')
     bundle = load_taste_model()
     adopt(bundle)  # learned weights and VLM questions, if the bundle has them
+    if a.profile != 'default':
+        W.update(PROFILES[a.profile])
     prior, reuse = {}, False  # a re-run of this folder keeps your stars and rejects, and (reuse: the same
     with contextlib.suppress(OSError, ValueError, KeyError, TypeError):  # model and questions) the VLM's answers and captions
         old = load_state(out_dir)
         prior, reuse = {p['path']: p for p in old['photos']}, old.get('vlm_key') == vlm_key()
-    if os.path.isdir(out_dir) and os.listdir(out_dir) and not os.path.exists(os.path.join(out_dir, 'picker.json')):
+    if os.path.isdir(out_dir) and os.listdir(out_dir) and not any(
+            os.path.exists(os.path.join(out_dir, m)) for m in ('picker.json', FEATURE_CACHE)):
         sys.exit(f'{out_dir} already has files not made by picker; choose another --out.')
 
     paths = list_images(folder)
     log(f'{len(paths)} images found')
     if not paths:
         sys.exit(0)
-    if a.topk is None:
-        a.topk = max(20, -(-len(paths) // 2))
 
-    rows = embed_all(paths)
+    need_crop = bool(bundle and 'crop' in bundle.get('blocks', ()))
+    rows = embed_all(paths, need_crop=need_crop) if a.no_cache else embed_cached(paths, out_dir, need_crop=need_crop)
     log(f'analysed {len(rows)} on {device()}')
 
     stars = picasa_stars(folder)
@@ -1737,7 +2544,7 @@ def main():
         score(ok)
     order = scene_order(ok)
     log(f'{n_scenes} scenes, {len({r["event"] for r in ok})} outings')
-    cands = candidates(order, a.vlm_images)
+    cands = candidates(order, a.vlm_images, alt_margin=1.5)
     vlm, use_vlm = None, not a.no_vlm and device() == 'cuda'
     if use_vlm:
         for r in cands:  # answers from the last run of this folder, if the model and questions match
@@ -1766,18 +2573,26 @@ def main():
         r['final'] = r['score'] + r.get('vlm_total', 0.0)
     # Rejected frames (review page, Lightroom) stay on the review page but can't be picked.
     heroes = [max(c, key=lambda r: r['final']) for g in order if (c := [r for r in g if not rejected(r)])]
-    picks = select(heroes, a.topk)
-    for r in heroes:
+    topk_val = parse_topk(a.topk, len(paths), len(heroes))
+    picks = select(heroes, topk_val, diversity=a.diversity)
+    for r in ok:
         r['pick'] = False
+        r.pop('rank', None)
+        r.pop('tie', None)
     for i, r in enumerate(picks, 1):
         r['pick'], r['rank'] = True, i
-    log(f'{len(picks)} picks' + (f' (stopped short of {a.topk}: the rest were weak or repeats)'
-                                  if a.topk and len(picks) < min(a.topk, len(heroes)) else ''))
+    tie_added = apply_burst_ties(order, picks) if a.burst_ties else []
+    if not a.burst_ties:
+        find_close_calls(order, picks)  # still tag close calls for review.html's Close Calls tab
+    all_picks = picks + tie_added
+    log(f'{len(picks)} picks' + (f' (+{len(tie_added)} burst tie-break frames)' if tie_added else '')
+        + (f' (stopped short of {topk_val}: the rest were weak or repeats)'
+           if topk_val and len(picks) < min(topk_val, len(heroes)) else ''))
 
     if use_vlm:
-        for r in picks if reuse else []:  # last run's captions, including ones a Claude pass corrected
+        for r in all_picks if reuse else []:  # last run's captions, including ones a Claude pass corrected
             r.update({k: v for k, v in prior.get(r['path'], {}).items() if k in ('caption', 'keywords', 'written')})
-        need = [r for r in picks if not r.get('caption')]
+        need = [r for r in all_picks if not r.get('caption')]
         if need:
             log(f'captioning {len(need)} picks')
             import torch
@@ -1794,7 +2609,8 @@ def main():
     shown = [r for g in order for r in g]  # review set: every scene, hero first, alternates after
     for r in shown:
         r['flags'] = flags(r)
-    state = dict(folder=folder, n_total=len(paths), n_scenes=n_scenes, watermark=a.watermark, size=a.size, tag_originals=a.tag_originals,
+    state = dict(folder=folder, n_total=len(paths), n_scenes=n_scenes, watermark=a.watermark, size=a.size,
+                 tag_originals=a.tag_originals, profile=a.profile, diversity=a.diversity, burst_ties=a.burst_ties,
                  vlm_key=vlm_key() if use_vlm else None,
                  photos=[public(r) for r in shown])
     mirror(out_dir, state, a.tag_originals)  # share copies, captions.txt, originals' captions
@@ -2140,6 +2956,26 @@ def demo():
         assert '3' not in [l.split('\t')[3] for l in open(os.path.join(out, 'agent', 'manifest.tsv'), encoding='utf-8')][1:]
         clear_output(out)
         assert not os.path.exists(os.path.join(out, 'agent')), 're-run clears a stale pass'
+
+    # New upgrades self-check: parse_topk (% + sublinear), burst ties, anchor-bounded scenes,
+    # high-ISO noise-robust focus, XMP sidecar, SubSecTimeOriginal, feature cache inside out_dir.
+    assert parse_topk(None, 234, 200) == 117 and parse_topk(None, 500, 400) == 250
+    assert parse_topk(None, 3000, 1200) == 450 and parse_topk('25%', 1000, 200) == 50 and parse_topk('0', 500, 200) == 0
+    assert out_name(7, 'x/a.JPG', 'a') == '007a_a.JPG' and out_name(7, 'x/b.NEF', 'b') == '007b_b.jpg'
+    noisy_blur = np.clip(blurred.astype(np.float32) + rng.normal(0, 10.0, blurred.shape), 0, 255).astype(np.uint8)
+    assert measure(noisy_blur)['sharp'] < 0.04, f'high-ISO blur must not fake sharpness: {measure(noisy_blur)["sharp"]}'
+    with tempfile.TemporaryDirectory() as td:
+        p1 = os.path.join(td, 'burst1.jpg')
+        ex = Image.Exif()
+        ex.get_ifd(0x8769)[36867] = '2026:05:06 07:08:09'
+        ex.get_ifd(0x8769)[0x9291] = '5'  # 0.5s, NOT 0.005s
+        Image.new('RGB', (100, 80)).save(p1, exif=ex)
+        with open(os.path.join(td, 'burst1.xmp'), 'w', encoding='utf-8') as f:
+            f.write('<x:xmpmeta><rdf:Description xap:Rating="5"/></x:xmpmeta>')
+        with Image.open(p1) as im_:
+            m_ = read_meta(im_, p1)
+        assert abs((m_['time'] % 1.0) - 0.5) < 1e-6 and m_['rating'] == 5, m_
+        assert sidecar_rating(p1) == 5
 
     print('ok')
 

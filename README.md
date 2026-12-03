@@ -14,7 +14,7 @@ runs on your own GPU: no uploads, no accounts. Your originals stay where they ar
   (Qwen3-VL-8B) answering yes/no questions, and optionally a taste model trained on your own stars.
 - **Picks a varied set**, not 12 shots of one costume, and stops early instead of padding.
 - **Captions** the picks and gives you a review page for swapping frames and adding stars.
-- **Optional Claude pass** from contact sheets, at about 90 tokens a photo.
+- **Optional cloud second pass** from contact sheets (Claude Code, Gemini, Claude, or OpenAI), at about 90 tokens a photo.
 
 A 464-photo convention day takes about 5 minutes on an RTX 4080. The story behind it, with numbers and the
 things that didn't work: [blog post](docs/blog-post.md).
@@ -40,9 +40,11 @@ Desktop/
     ...
     captions.txt         file name <tab> caption
     picker.json          everything the run knew (a re-run reuses it)
+    picker_cache.npz     cached image features (deleted when you delete this folder)
 ```
 
 The output always goes outside the photo folder, so Picasa or Lightroom won't index the copies as duplicates.
+Nothing is cached outside this folder except the downloaded models.
 
 By default each pick's original also gets its caption and keywords, through ExifTool and only in **empty**
 fields. Pixels, file dates and anything you wrote stay as they were, and RAW files are never written to.
@@ -90,43 +92,55 @@ whether you want the review page. On an RTX 4080 a 234-photo day then takes abou
 
 | Flag | Default | |
 |---|---|---|
-| `--topk N` | half the photos (min 20) | Most picks to make; it stops sooner if only weak shots or repeats are left. `0` = one per scene. |
-| `--out DIR` | `<folder> (picker)` on the Desktop | Where the copies go (never inside the photo folder). |
-| `--watermark TEXT` | `$PICKER_WATERMARK`, else none | Signature in the bottom-right corner; `\n` for a second line. |
+| `--topk N` | half up to 500, slower growth up to 450 | Max picks: a number (`50`), a share of scenes (`25%`), or `0` (one per scene). Stops early if only weak shots or repeats are left. |
+| `--burst-ties` | off | Also keep the runner-up (`007a_`, `007b_`) when two frames of a burst are too close to call. |
 | `--size PX` | full size | Long edge of the copies. `2160` is plenty for Instagram or a phone, and a tenth of the bytes. |
 | `--no-vlm` | | Much faster; no captions or yes/no questions. |
-| `--vlm-images N` | 800 | How many photos the VLM judges (~0.25 s each), each scene's best first; the rest still compete, on score alone. |
+| `--review` | | Reopen a run's review page (with the same `--out`, if you used one). |
+| `--out DIR` | `<folder> (picker)` on the Desktop | Where the copies go (never inside the photo folder; finds the Windows Desktop from WSL too). |
+| `--watermark TEXT` | `$PICKER_WATERMARK`, else none | Signature in the bottom-right corner; `\n` for a second line. |
+| `--profile NAME` | `default` | Optional preset: `default` (tuned weights), `general` (turns the allure bonus off), `social`, or `landscape`. |
+| `--diversity X` | 1.0 | How strongly repeats are penalised (`> 1` for more variety, `< 1` to allow more shots of one subject). |
+| `--vlm-images N` | 800 | How many photos the VLM judges (~0.25 s each): each scene's best plus close burst alternates; the rest still compete on score alone. |
 | `--blur X` | 0.04 | Focus gate. Lower keeps softer frames, `0` turns it off. Long exposures and ICM are never gated. |
 | `--scene-sim X` | 0.90 | How alike two frames must be (0–1, SigLIP similarity) to count as one scene. |
-| `--no-tag-originals` | | Write nothing to the originals; that run's review page and Claude pass won't either. |
-| `--review` | | Reopen a run's review page (with the same `--out`, if you used one). |
+| `--no-cache` | | Recompute image features instead of reusing `<out>/picker_cache.npz`. |
+| `--no-tag-originals` | | Write nothing to the originals; that run's review page and second pass won't either. |
+| `--sheets`, `--apply`, `--llm` | | The [optional second pass](#optional-a-second-pass-with-a-cloud-model) (Claude Code or direct API). |
 | `--demo` | | Self-check, no GPU or models needed. |
-| `--sheets`, `--apply` | | The [Claude pass](#optional-a-second-pass-with-claude). |
 
 ```bash
 uv run picker.py "<folder>" --topk 50     # about 50 picks
+uv run picker.py "<folder>" --topk 25% --burst-ties   # a quarter of scenes, plus close burst pairs
 uv run picker.py "<folder>" --topk 0      # one per scene; trim on the review page
 uv run picker.py "<folder>" --no-vlm      # quick look
 uv run picker.py "<folder>" --size 2160 --watermark "" --out "D:\insta\shoot"   # phone-sized, unsigned
 uv run picker.py --review "<folder>"      # back to the review page
 ```
 
-A re-run of the same folder (after adding photos, say) reuses the VLM's answers and captions, so it's
-quicker, and keeps the stars and rejects you gave on the review page. To sign every copy without the
-flag, set the variable once: `setx PICKER_WATERMARK "Your Name\n@you"` on Windows, or
-`export PICKER_WATERMARK='Your Name\n@you'` on Linux.
+A re-run of the same folder reuses cached features (`picker_cache.npz`), VLM answers and captions, so
+tweaking flags or adding a few new photos takes seconds. Your stars and rejects from the review page are kept
+too. To sign every copy without the flag, set the variable once: `setx PICKER_WATERMARK "Your Name\n@you"` on
+Windows, or `export PICKER_WATERMARK='Your Name\n@you'` on Linux.
 
 ### The review page
 
 A local page (127.0.0.1 only) with the picks first, then the near-misses, each with its scene's other frames.
+It includes a **Close calls** filter for hard bursts, a live Top-K and diversity preview bar (no GPU re-run),
+and an **Export Top N** button for quick resized sets. Edits save in the background so keypresses stay instant.
 
 | Key | |
 |---|---|
 | ← → | previous / next scene |
 | ↑ ↓ | the scene's other frames |
-| H | make this frame the scene's pick |
+| C | side-by-side burst comparison |
+| Z | 100% zoom onto the subject's eyes (synced in side-by-side view) |
+| H | make this frame the scene's main pick |
+| K | keep or drop this frame (lets you keep two or more from one burst) |
 | 1–5, 0 | stars / clear |
 | X | reject (leaves the output folder) |
+| I | show or hide score breakdown |
+| Ctrl+Z / U | undo last edit |
 | Space, Esc | full size / close |
 
 Stars and rejects are saved into the original's rating, unless it already had one you set, so the next
@@ -163,23 +177,29 @@ folder is matched to its source by capture times, so your exports label the shoo
   10+ other photos. With less, you still get a taste model, with the hand-set weights.
 - **Output:** `taste_model.pkl` next to `picker.py` (the old one becomes `taste_model.previous.pkl`).
 - **Lightroom:** ratings that live only in the catalog are invisible. Run *Metadata → Save Metadata to File*
-  first. `.xmp` sidecars aren't read.
+  first. Both embedded XMP and `.xmp` sidecars are read.
 
-## Optional: a second pass with Claude
+## Optional: a second pass with a cloud model
 
 Picker is good at *which frame* and weaker at *which moments matter*: it under-picks group shots, kids, the
-costume contest and laughter. The `photo-roundup` skill lets [Claude Code](https://claude.com/claude-code)
-fix that from numbered contact sheets, at ~90 tokens a photo instead of ~1,500 for the full image. Open
-Claude Code in this folder and run:
+costume contest and laughter. A second pass from numbered contact sheets costs about 90 tokens a photo instead
+of 1,500 for the full image, and catches captions that invent facts.
+
+**With Claude Code:** open it in this folder and run the `photo-roundup` skill:
 
 ```
 /photo-roundup "D:\Photos\Icon 2026 day 3" 120
 ```
 
-The number is how many photos you want. The skill's default brief is "appeal" (striking people, cool
-moments, dramatic light); edit `.claude/skills/photo-roundup/SKILL.md` to give it yours. It works through
-`picker.py --sheets` and `--apply`, under the same no-overwrite rules, and checks each VLM caption against its
-photo, since captions occasionally invent things.
+The number is how many photos you want. Edit `.claude/skills/photo-roundup/SKILL.md` to change the brief.
+
+**Directly from the command line** (Gemini, Claude, or OpenAI, using your own API key env var):
+
+```bash
+uv run picker.py "D:\Photos\Icon 2026 day 3" --llm gemini --llm-brief "best travel highlights"
+```
+
+Both paths apply changes through `picker.py --apply` under the same no-overwrite rules.
 
 ## How it works
 

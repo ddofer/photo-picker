@@ -31,9 +31,9 @@ The output defaults to `<folder name> (picker)` on the Desktop.
 | Step | Flags | Notes |
 |---|---|---|
 | Run | `--topk N` | a few minutes per 500 photos; run it in the background |
-| Sheets | `--sheets` | `<out>/agent/`: `manifest.tsv`, `picks-dD-NN.jpg`, `bench-dD-NN.jpg` (every bench scene, best first) |
+| Sheets | `--sheets` | `<out>/agent/`: `manifest.tsv`, `picks-dD-NN.jpg`, `bench-dD-NN.jpg`, plus `ties-NN.jpg` (close-call burst pairs); `--sheets-max-bench N` caps bench on huge shoots |
 | Closer look | `--sheets 12,40,41` | 3-across sheet of just those ids (up to ~9): alternates, blinks, captions |
-| Apply | `--apply "<out>/agent/edits.json"` | Renames moved picks, exports new ones, writes changed captions |
+| Apply | `--apply "<out>/agent/edits.json"` | Renames moved picks, swaps alternates in place, exports new ones, writes changed captions |
 
 ## Procedure
 
@@ -69,13 +69,13 @@ The output defaults to `<folder name> (picker)` on the Desktop.
    (grouped, not per photo), and any captions you weren't sure of.
 
 ```json
-{"drop": [12, 40], "add": [77, 103],
+{"drop": [12, 40], "add": [77, 103], "swap": {"15": 16},
  "captions": {"77": "Two cosplayers laughing at the costume contest", "15": "Fixed caption"},
  "keywords": {"77": ["cosplay", "contest", "laughing"]},
  "order": [103, 5, 77]}
 ```
 
-Ids are manifest ids; every key is optional. `keywords` only take effect on adds.
+Ids are manifest ids; every key is optional. `swap` replaces a hero in-place (keeping its rank and caption). `keywords` only take effect on adds.
 
 ## Subagents (optional)
 

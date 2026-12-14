@@ -404,6 +404,72 @@ class TestUpgrades(unittest.TestCase):
         self.assertEqual(len(clean['swap']), 1)  # duplicate target deduplicated
         self.assertEqual(str(llm_roundup.httpx.URL('https://example.com/v1?key=SECRET').copy_with(query=None)), 'https://example.com/v1')
 
+    def test_vlm_tiebreak_bursts(self):
+        e1, e2, e3, e4 = (_unit(self.rng.normal(size=16)) for _ in range(4))
+
+        class FakeVlm:
+            def __init__(self, responses):
+                self.responses = list(responses)
+                self.calls = []
+
+            def pick_burst(self, paths, perm_avg=True):
+                self.calls.append((list(paths), perm_avg))
+                probs = self.responses.pop(0)
+                return int(np.argmax(probs)), probs
+
+        # Scene 0: clear runner-up win (0.82 vs 0.18) -> swap in-place, clear close_call
+        h0 = _row(0, e1, path='s0_h.jpg', scene=0, final=5.0, eyes_open=0.9)
+        a0 = _row(1, e1, path='s0_a.jpg', scene=0, final=4.9, eyes_open=0.9)
+        h0['pick'], h0['rank'] = True, 1
+        # Scene 1: toss-up (0.46 vs 0.54) -> keep hero & keep close_call
+        h1 = _row(10, e2, path='s1_h.jpg', scene=1, final=4.5, eyes_open=0.9)
+        a1 = _row(11, e2, path='s1_a.jpg', scene=1, final=4.4, eyes_open=0.9)
+        h1['pick'], h1['rank'] = True, 2
+        # Scene 2: 3-frame close call -> 3rd frame wins (0.65)
+        h2 = _row(20, e3, path='s2_h.jpg', scene=2, final=4.0, eyes_open=0.9)
+        a2 = _row(21, e3, path='s2_a.jpg', scene=2, final=3.95, eyes_open=0.9)
+        b2 = _row(22, e3, path='s2_b.jpg', scene=2, final=3.90, eyes_open=0.9)
+        h2['pick'], h2['rank'] = True, 3
+        # Scene 3: user-starred hero (rating=5) -> protected, never even passed to VLM
+        h3 = _row(30, e4, path='s3_h.jpg', scene=3, final=3.5, eyes_open=0.9, rating=5)
+        a3 = _row(31, e4, path='s3_a.jpg', scene=3, final=3.45, eyes_open=0.9)
+        h3['pick'], h3['rank'] = True, 4
+
+        order = [[h0, a0], [h1, a1], [h2, a2, b2], [h3, a3]]
+        picks = [h0, h1, h2, h3]
+        vlm = FakeVlm([[0.18, 0.82], [0.46, 0.54], [0.15, 0.20, 0.65]])
+        swapped, checked = P.vlm_tiebreak_bursts(vlm, order, picks, burst_ties=False)
+        self.assertEqual((swapped, checked), (2, 3))
+        self.assertEqual(len(vlm.calls), 3)  # scene 3 starred hero skipped
+        self.assertEqual(vlm.calls[2][0], ['s2_h.jpg', 's2_a.jpg', 's2_b.jpg'])
+        # Scene 0 swapped cleanly, close_call cleared (>=0.80)
+        self.assertIs(order[0][0], a0)
+        self.assertIs(picks[0], a0)
+        self.assertTrue(a0['pick'] and a0['rank'] == 1 and not h0['pick'])
+        self.assertEqual(a0['parts']['burst'], 0.82)
+        self.assertFalse(a0.get('close_call') or h0.get('close_call'))
+        # Scene 1 unchanged, close_call preserved
+        self.assertIs(picks[1], h1)
+        self.assertTrue(h1.get('close_call'))
+        # Scene 2 promoted 3rd frame to rank 3
+        self.assertIs(order[2][0], b2)
+        self.assertIs(picks[2], b2)
+        self.assertTrue(b2['pick'] and b2['rank'] == 3 and not h2['pick'])
+        # Scene 3 untouched
+        self.assertIs(picks[3], h3)
+
+        # burst_ties=True: swap keeps both frames and relabels winner 'a', former hero 'b'
+        ht = _row(40, e1, path='t_h.jpg', scene=4, final=5.0, eyes_open=0.9)
+        at = _row(41, e1, path='t_a.jpg', scene=4, final=4.9, eyes_open=0.9)
+        ht['pick'], ht['rank'], ht['tie'] = True, 1, 'a'
+        at['pick'], at['rank'], at['tie'] = True, 1, 'b'
+        t_order, t_picks = [[ht, at]], [ht]
+        sw2, ch2 = P.vlm_tiebreak_bursts(FakeVlm([[0.22, 0.78]]), t_order, t_picks, burst_ties=True)
+        self.assertEqual((sw2, ch2), (1, 1))
+        self.assertIs(t_order[0][0], at)
+        self.assertEqual((at['tie'], ht['tie'], at['rank'], ht['rank']), ('a', 'b', 1, 1))
+        self.assertTrue(at['pick'] and ht['pick'])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

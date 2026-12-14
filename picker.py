@@ -1547,6 +1547,40 @@ class Vlm:
         p /= p.sum()
         return float(p[0]) if kind == 'yn' else float(p @ np.arange(1.0, 6.0))
 
+    def pick_burst(self, paths, perm_avg=True):
+        """Compare 2-5 burst frames side-by-side in one forward pass (with optional reversed-order
+        permutation averaging to cancel slot bias). Returns (winner_idx, probs_list)."""
+        k = len(paths)
+        if k <= 1:
+            return 0, [1.0] * k
+        torch = self.torch
+        with ThreadPoolExecutor(min(k, 4)) as ex:
+            imgs = list(ex.map(lambda p: upright(p, VLM_SIDE), paths))
+        tids = self.target_ids[2:2 + k]  # token IDs for '1'..'k'
+
+        def _score(fs):
+            content = []
+            for idx, im in enumerate(fs, 1):
+                content.append({'type': 'text', 'text': f'Image {idx}:'})
+                content.append({'type': 'image', 'image': im})
+            content.append({'type': 'text', 'text': (
+                f'These {k} photos are from the same burst. Which frame (1 to {k}) is the sharpest, '
+                f'best-exposed keeper with the best expression? Answer with a single digit.')})
+            x = self.proc.apply_chat_template(
+                [[{'role': 'user', 'content': content}]], tokenize=True, add_generation_prompt=True,
+                return_dict=True, return_tensors='pt', padding=True, enable_thinking=False).to('cuda')
+            with torch.no_grad():
+                lg = self.model(**x, use_cache=False, logits_to_keep=1).logits[0, -1]
+                v = lg.index_select(-1, tids).float().cpu().numpy()
+                del lg
+            e = np.exp(v - v.max())
+            return e / e.sum()
+
+        p = _score(imgs)
+        if perm_avg:
+            p = 0.5 * (p + _score(imgs[::-1])[::-1])
+        return int(np.argmax(p)), [float(v) for v in p]
+
     def captions(self, paths, batch=24):  # 24: 1.4x faster than 8, same captions (greedy)
         if not paths:
             return []
@@ -1645,6 +1679,59 @@ def vlm_combine(cands):
         r['vlm_total'] = float(v)
         if 'parts' in r:
             r['parts']['vlm'] = round(float(v), 2)
+
+
+def vlm_tiebreak_bursts(vlm, order, picks, burst_ties=False, max_bursts=40):
+    """Side-by-side multi-frame VLM tie-breaker for close-call picked bursts (2-3 frames, perm-averaged).
+    Swaps a runner-up into the hero slot only when the VLM has a clear preference and hero is not user-starred."""
+    ties = find_close_calls(order, picks)[:max_bursts]
+    if not ties:
+        return 0, 0
+    all_finals = np.array([g[0]['final'] for g in order if g and 'final' in g[0]], float)
+    unit = max(float(all_finals.std()) if len(all_finals) > 1 else 1.0, 0.75)
+    by_scene = {g[0]['scene']: g for g in order if g}
+    pick_pos = {id(r): i for i, r in enumerate(picks)}
+    swapped, checked = 0, 0
+    for hero, runner_up, _ in ties:
+        if (hero.get('stars') or hero.get('rating') or 0) >= 4:
+            continue  # never override a frame the photographer already starred
+        g = by_scene.get(hero['scene'], [])
+        frames = [hero, runner_up]
+        extras = [r for r in g if r is not hero and r is not runner_up and not rejected(r)
+                  and shut_eyes_basis(r) >= EYES_SHUT and r.get('vlm', {}).get('awkward', 0) <= 0.8
+                  and (hero['final'] - r['final']) <= 0.45 * unit]
+        if extras:
+            frames.append(max(extras, key=lambda r: r['final']))
+        win_i, probs = vlm.pick_burst([r['path'] for r in frames], perm_avg=True)
+        checked += 1
+        winner = frames[win_i]
+        winner.setdefault('parts', {})['burst'] = round(probs[win_i], 2)
+        if winner is not hero:
+            hero.setdefault('parts', {})['burst'] = round(probs[0], 2)
+        min_p = 0.60 if len(frames) == 2 else 0.55
+        if win_i != 0 and probs[win_i] >= min_p and (probs[win_i] - probs[0]) >= 0.15:
+            rank = hero['rank']
+            if winner in g:
+                g.remove(winner)
+                g.insert(0, winner)
+            if burst_ties:
+                for q in g:
+                    q.pop('tie', None)
+                winner['pick'], winner['rank'], winner['tie'] = True, rank, 'a'
+                _relabel_scene_ties(g)
+            else:
+                hero['pick'] = False
+                hero.pop('rank', None)
+                hero.pop('tie', None)
+                winner['pick'], winner['rank'] = True, rank
+                winner.pop('tie', None)
+            if id(hero) in pick_pos:
+                picks[pick_pos[id(hero)]] = winner
+            swapped += 1
+        if probs[win_i] >= 0.80 and not burst_ties:
+            for r in frames:
+                r.pop('close_call', None)
+    return swapped, checked
 
 
 def flags(r):
@@ -2716,6 +2803,17 @@ def main():
     picks, tie_added, topk_val, n_heroes = select_and_tag(
         order, len(paths), a.topk, diversity=a.diversity, burst_ties=a.burst_ties)
     all_picks = picks + tie_added
+    if use_vlm and vlm is not None:
+        import torch
+        try:
+            swapped, checked = vlm_tiebreak_bursts(vlm, order, picks, burst_ties=a.burst_ties)
+            if checked:
+                log(f'VLM burst tie-breaker: checked {checked} close calls, swapped {swapped} heroes')
+                all_picks = sorted([r for g in order for r in g if kept(r)],
+                                   key=lambda r: (r.get('rank', 10**9), r.get('tie') or ''))
+        except torch.OutOfMemoryError:
+            torch.cuda.empty_cache()
+            log('the VLM ran out of GPU memory during burst tie-breaking: keeping single-frame picks')
     log(f'{len(picks)} picks' + (f' (+{len(tie_added)} burst tie-break frames)' if tie_added else '')
         + (f' (stopped short of {topk_val}: the rest were weak or repeats)'
            if topk_val and len(picks) < min(topk_val, n_heroes) else ''))

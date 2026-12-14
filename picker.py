@@ -26,6 +26,7 @@ import numpy as np
 
 os.environ.setdefault('TRANSFORMERS_VERBOSITY', 'error')  # model-config chatter, not the user's problem
 os.environ.setdefault('HF_HUB_DISABLE_SYMLINKS_WARNING', '1')  # Windows without Developer Mode: harmless
+os.environ.setdefault('USE_HUB_KERNELS', '0')  # transformers 5.27+ auto-loads Hub kernels (needs triton, breaks Windows/offline)
 warnings.filterwarnings('ignore', message='inner dimension')  # bitsandbytes: slower kernel path, still correct
 warnings.filterwarnings('ignore', message='pkg_resources is deprecated')  # openai-clip's import; setuptools<81 is pinned
 from PIL import Image, ImageOps
@@ -660,12 +661,15 @@ def siglip():
             e = model.text_model(**t).pooler_output
             return e / e.norm(dim=-1, keepdim=True)
     txt, traits, non_photo_txt = text(GENRES.values()), text(TRAITS + ALLURE), text(NON_PHOTO)
+    del model.text_model  # ~450M params (~900 MB fp16) unneeded after prompts are encoded
+    if dev == 'cuda':
+        torch.cuda.empty_cache()
     # Two more aesthetic predictors, from pyiqa. Measured on 1,414 of my photos against my Picasa
     # stars: v2.5 alone swung from AUC 0.66 to 0.37 (worse than chance) by folder; averaging it with
     # NIMA and MUSIQ-AVA held 0.65-0.68 everywhere, for ~+30s per 1,000 photos.
     import pyiqa
     with contextlib.redirect_stdout(io.StringIO()):  # pyiqa prints a line per checkpoint it loads
-        iqa = [pyiqa.create_metric(n, device=dev, as_loss=False) for n in ('nima', 'musiq-ava')]
+        iqa = [pyiqa.create_metric(n, device=dev, as_loss=False, check_input_range=False) for n in ('nima', 'musiq-ava')]
     return model, head, txt, traits, dt, dev, iqa, non_photo_txt
 
 
@@ -710,6 +714,8 @@ def _fgaesq():
         clip.load = real
     model.load_state_dict(sd)
     model = model.to(device()).eval()
+    # Avoid upstream GPU->CPU->NumPy->GPU round-trip inside FGAesQ.add_scale_embed on every draw.
+    model.add_scale_embed = lambda emb, masks, m=model: emb + m.scale_embedding[0][masks[:, 1:].long()]
     # Its 'series' mode (patches where two frames of a burst differ) found the frame I chose from a burst no
     # better than this single-photo score (0.588 vs 0.591, 1,265 pairs in 632 bursts) at many times the cost,
     # so it isn't used.
@@ -1463,6 +1469,7 @@ class Vlm:
         tid = lambda s: tok.encode(s, add_special_tokens=False)[0]
         self.yes, self.no = tid('Yes'), tid('No')
         self.digits = [tid(str(i)) for i in range(1, 6)]
+        self.target_ids = torch.tensor([self.yes, self.no, *self.digits], dtype=torch.long, device='cuda')
         self.vision_end = tok.convert_tokens_to_ids('<|vision_end|>')
 
     def _inputs(self, imgs, qs):
@@ -1490,14 +1497,21 @@ class Vlm:
         T = torch.full((len(tails), max(map(len, tails))), self.proc.tokenizer.pad_token_id, dtype=torch.long)
         for j, t in enumerate(tails):
             T[j, :len(t)] = torch.tensor(t)  # right-padded: the pads come after each row's last real token
+        nq = len(questions)
+        T_cuda = T.cuda()
         last = [len(t) - 1 for t in tails]
         keep = sorted(set(last))  # logits only where a question ends: ~30x less lm_head work and memory
         keep_t = torch.tensor(keep, device='cuda')
+        pos_t = torch.tensor([keep.index(l) for l in last], dtype=torch.long, device='cuda')
         out = [None] * len(paths)
+        if not paths:
+            return out
+        chunks = [range(c, min(c + chunk, len(paths))) for c in range(0, len(paths), chunk)]
         with ThreadPoolExecutor(8) as ex:
-            for c in range(0, len(paths), chunk):  # decode a chunk ahead, not all 800 at once
-                ids = range(c, min(c + chunk, len(paths)))
-                imgs = dict(zip(ids, ex.map(lambda i: upright(paths[i], VLM_SIDE), ids)))
+            futs = [ex.submit(upright, paths[i], VLM_SIDE) for i in chunks[0]]
+            for ci, ids in enumerate(chunks):  # decode next chunk on CPU while GPU runs this chunk
+                imgs = {i: f.result() for i, f in zip(ids, futs)}
+                futs = [ex.submit(upright, paths[i], VLM_SIDE) for i in chunks[ci + 1]] if ci + 1 < len(chunks) else []
                 by_size = {}
                 for i in ids:
                     by_size.setdefault(imgs[i].size, []).append(i)
@@ -1511,28 +1525,39 @@ class Vlm:
                                                mm_token_type_ids=x['mm_token_type_ids'][:, :n],
                                                pixel_values=x['pixel_values'], image_grid_thw=x['image_grid_thw'],
                                                use_cache=True, logits_to_keep=1).past_key_values
-                            cache.batch_repeat_interleave(len(questions))
-                            lg = self.model(input_ids=T.repeat(len(grp), 1).cuda(), past_key_values=cache,
-                                            use_cache=False, logits_to_keep=keep_t).logits.float()
+                            cache.batch_repeat_interleave(nq)
+                            lg = self.model(input_ids=T_cuda.repeat(len(grp), 1), past_key_values=cache,
+                                            use_cache=False, logits_to_keep=keep_t).logits
+                            # Slice only the 7 target vocab tokens and each question's end position before fp32/CPU (36->1 syncs/group).
+                            rows_t = torch.arange(len(grp) * nq, device='cuda')
+                            lg7 = lg.index_select(-1, self.target_ids)[rows_t, pos_t.repeat(len(grp))].float().cpu().numpy()
+                            del cache, lg
                         for a, i in enumerate(grp):
-                            out[i] = [self._read(lg[a * len(questions) + j, keep.index(last[j])], kind)
+                            base_idx = a * nq
+                            out[i] = [self._read(lg7[base_idx + j], kind)
                                       for j, (_, kind) in enumerate(questions)]
                 print(f'\r  {ids[-1] + 1}/{len(paths)}', end='', flush=True)
         print()
         return out
 
-    def _read(self, logits, kind):
-        if kind == 'yn':
-            return float(self.torch.softmax(logits[[self.yes, self.no]], 0)[0])
-        p = self.torch.softmax(logits[self.digits], 0)
-        return float((p * self.torch.arange(1, 6, device=p.device)).sum())
+    @staticmethod
+    def _read(logits7, kind):
+        v = logits7[:2] if kind == 'yn' else logits7[2:]
+        p = np.exp(v - v.max())
+        p /= p.sum()
+        return float(p[0]) if kind == 'yn' else float(p @ np.arange(1.0, 6.0))
 
     def captions(self, paths, batch=24):  # 24: 1.4x faster than 8, same captions (greedy)
+        if not paths:
+            return []
         out = []
+        batches = [paths[i:i + batch] for i in range(0, len(paths), batch)]
         with ThreadPoolExecutor(8) as ex:
-            for i in range(0, len(paths), batch):
-                some = paths[i:i + batch]
-                x = self._inputs(list(ex.map(lambda p: upright(p, VLM_SIDE), some)), [CAPTION_Q] * len(some))
+            futs = [ex.submit(upright, p, VLM_SIDE) for p in batches[0]]
+            for bi, some in enumerate(batches):
+                imgs = [f.result() for f in futs]
+                futs = [ex.submit(upright, p, VLM_SIDE) for p in batches[bi + 1]] if bi + 1 < len(batches) else []
+                x = self._inputs(imgs, [CAPTION_Q] * len(some))
                 with self.torch.no_grad():
                     g = self.model.generate(**x, max_new_tokens=64, do_sample=False)
                 out += self.proc.batch_decode(g[:, x['input_ids'].shape[1]:], skip_special_tokens=True)

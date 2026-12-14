@@ -75,13 +75,13 @@ The output defaults to `<folder name> (picker)` on the Desktop.
  "order": [103, 5, 77]}
 ```
 
-Ids are manifest ids; every key is optional. `swap` replaces a hero in-place (keeping its rank and caption). `keywords` only take effect on adds.
+Ids are manifest ids; every key is optional. `swap` replaces a hero in-place (keeping its rank and caption). `keywords` are always saved in `picker.json` and written via ExifTool for added photos or photos whose caption also changed.
 
 ## Subagents (optional)
 
 For a multi-day shoot or more than ~150 scenes, give each day to a subagent, so the main context never
 loads the sheets. Brief each with this file's over- and under-pick lists, its day number, the day's target,
-the manifest path and its sheet paths. Ask for JSON back (`drop`, `add`, `captions`, plus up to 5 lines of
+the manifest path and its sheet paths. Ask for JSON back (`drop`, `add`, `swap`, `captions`, `keywords`, `order`, plus up to 5 lines of
 notes), not prose, and merge it.
 
 ## Rules

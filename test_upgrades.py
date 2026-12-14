@@ -70,9 +70,9 @@ class TestUpgrades(unittest.TestCase):
             self.assertAlmostEqual(m2['time'] - m1['time'], 0.45, places=5)
             self.assertEqual(m1['rating'], -1)
             self.assertEqual(m2['rating'], 4)
-            # train_taste.sniff_rating parity
-            self.assertEqual(T.sniff_rating(p1), -1)
-            self.assertEqual(T.sniff_rating(p2), 4)
+            # quick_rating(fallback=False) parity
+            self.assertEqual(P.quick_rating(p1, fallback=False), -1)
+            self.assertEqual(P.quick_rating(p2, fallback=False), 4)
             self.assertEqual(P.quick_rating(p2), 4)
 
     def test_high_iso_noise_robust_focus(self):
@@ -320,7 +320,7 @@ class TestUpgrades(unittest.TestCase):
                 st_code, data = req('POST', '/api/keep', dict(id=1, keep=True))
                 self.assertEqual(st_code, 200)
                 st = json.loads(data)
-                self.assertEqual((st['photos'][0]['tie'], st['photos'][1]['tie']), ('a', 'b'))
+                self.assertEqual((st['updated']['0']['tie'], st['updated']['1']['tie']), ('a', 'b'))
                 # Live reselect preview (no disk change)
                 st_code, data = req('POST', '/api/reselect', dict(topk='2', diversity=1.0, burst_ties=False, apply=False))
                 self.assertEqual(st_code, 200)
@@ -389,7 +389,7 @@ class TestUpgrades(unittest.TestCase):
             with Image.open(p) as im:
                 self.assertIsNone(P.file_rating(im, path=p))
             self.assertIsNone(P.quick_rating(p))
-            self.assertIsNone(T.sniff_rating(p))
+            self.assertIsNone(P.quick_rating(p, fallback=False))
 
         # 4) llm_roundup JSON decoder with trailing braces, bool guard, picks-before-bench batching
         parsed = llm_roundup.parse_json_response('Here you go:\n{"drop": [1], "notes": "ok"}\nNote: {extra}')
@@ -402,7 +402,7 @@ class TestUpgrades(unittest.TestCase):
         self.assertEqual(clean['drop'], [])
         self.assertEqual(clean['add'], [])
         self.assertEqual(len(clean['swap']), 1)  # duplicate target deduplicated
-        self.assertEqual(llm_roundup._safe_url('https://example.com/v1?key=SECRET'), 'https://example.com/v1')
+        self.assertEqual(str(llm_roundup.httpx.URL('https://example.com/v1?key=SECRET').copy_with(query=None)), 'https://example.com/v1')
 
 
 if __name__ == '__main__':

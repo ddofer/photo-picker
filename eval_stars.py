@@ -32,10 +32,6 @@ PROMPTS = {
 }
 
 
-def auc(s, y):
-    return roc_auc_score(y, s)  # handles ties
-
-
 def main():
     sys.stdout.reconfigure(errors='replace')
     ap = argparse.ArgumentParser()
@@ -53,18 +49,22 @@ def main():
     P.log(f'{len(todo)} folders, {sum(len(t[1]) for t in todo)} photos')
     data = []
     for d, paths in todo:
-        rows = [r for r in P.embed_all(paths, keep=True) if not r['junk']]
-        lab = {id(r): y for r, y in T.harvest(rows, stars)}
-        rows = [r for r in rows if id(r) in lab]
-        data.append((d, rows, np.array([lab[id(r)] >= 3 for r in rows])))
+        rows = [r for r in P.embed_all(paths, keep=True, need_crop=False) if not r['junk']]
+        lab = T.harvest(rows, stars)
+        data.append((d, [r for r, _ in lab], np.array([v >= 3 for _, v in lab])))
     vlm = P.Vlm(P.VLM)
-    scores = {}
-    for name, q in PROMPTS.items():
-        t = time.time()
-        flat = [r for _, rows, _ in data for r in rows]
-        vals = iter(a[0] for a in vlm.ask([r['path'] for r in flat], [(q, 'rate')]))
-        scores[name] = [np.array([next(vals) for _ in rows]) for _, rows, _ in data]
-        P.log(f'{name}: {time.time() - t:.0f}s')
+    flat = [r for _, rows, _ in data for r in rows]
+    names = list(PROMPTS)
+    t = time.time()
+    all_ans = vlm.ask([r['path'] for r in flat], [(PROMPTS[n], 'rate') for n in names])
+    P.log(f'{len(names)} prompts (shared KV cache): {time.time() - t:.0f}s')
+    scores = {n: [] for n in names}
+    pos = 0
+    for _, rows, _ in data:
+        chunk = all_ans[pos:pos + len(rows)]
+        pos += len(rows)
+        for j, n in enumerate(names):
+            scores[n].append(np.array([a[j] for a in chunk]))
     zs = P.z
     scores['mean of prompts'] = [sum(zs(scores[n][i]) for n in PROMPTS) for i in range(len(data))]
     scores['aesthetic ensemble'] = [sum(zs(np.array([r[k] for r in rows])) for k in ('aesthetic', 'nima', 'musiq'))
@@ -72,11 +72,11 @@ def main():
     ok = [i for i, (_, _, y) in enumerate(data) if y.sum() >= 5 and (~y).sum() >= 10]
     print(f'\nmean within-folder AUC over {len(ok)} folders (0.5 = chance); spread = p10-p90 of the raw rating')
     for name, v in scores.items():
-        a_ = np.mean([auc(v[i], data[i][2]) for i in ok])
+        a_ = np.mean([roc_auc_score(data[i][2], v[i]) for i in ok])
         raw = np.concatenate([v[i] for i in ok])
         print(f'  {name:20s} {a_:.3f}   spread {np.percentile(raw, 10):.2f}-{np.percentile(raw, 90):.2f}')
     for name in PROMPTS:
-        a_ = np.mean([auc(zs(scores[name][i]) + zs(scores['aesthetic ensemble'][i]), data[i][2]) for i in ok])
+        a_ = np.mean([roc_auc_score(data[i][2], zs(scores[name][i]) + zs(scores['aesthetic ensemble'][i])) for i in ok])
         print(f'  {name:9s} + ensemble   {a_:.3f}')
 
 

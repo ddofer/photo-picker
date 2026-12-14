@@ -3,7 +3,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Picker review</title>
 <style>
- :root{--bg:#101113;--card:#1a1c20;--card2:#22252b;--fg:#e1e4e8;--dim:#8b949e;--hi:#fff;--acc:#f5b400;--ok:#3fb950;--bad:#e5484d;--ring:#4b8cf5;--tie:#c084fc}
+ :root{--bg:#101113;--card:#1a1c20;--fg:#e1e4e8;--dim:#8b949e;--hi:#fff;--acc:#f5b400;--ok:#3fb950;--bad:#e5484d;--ring:#4b8cf5;--tie:#c084fc}
  *{box-sizing:border-box}
  body{margin:0;padding:14px 16px 40px;background:var(--bg);color:var(--fg);font:13px/1.45 system-ui,-apple-system,sans-serif}
  header{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;margin-bottom:10px}
@@ -12,10 +12,11 @@
  .pill.sync{background:#2d2612;color:var(--acc)} .pill.ok{background:#152a1b;color:var(--ok)}
  .bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px;padding:8px 10px;background:var(--card);border-radius:8px;border:1px solid #262a31}
  .bar label{display:flex;align-items:center;gap:5px;color:var(--dim);font-size:12px}
- .bar input[type=number],.bar input[type=text],.bar select{background:#121418;color:var(--fg);border:1px solid #333842;border-radius:5px;padding:3px 6px;font-size:12px}
+ .bar input[type=text],.bar select{background:#121418;color:var(--fg);border:1px solid #333842;border-radius:5px;padding:3px 6px;font-size:12px}
  .bar input[type=range]{accent-color:var(--ring);width:100px}
  button{background:#242830;color:var(--fg);border:1px solid #353b45;border-radius:6px;padding:3px 10px;font-size:12px;cursor:pointer}
  button:hover{border-color:#586070;color:#fff}
+ button:disabled{opacity:.4;cursor:default}
  button.on{background:var(--ring);border-color:var(--ring);color:#fff}
  button.primary{background:var(--acc);border-color:var(--acc);color:#111;font-weight:600}
  .chips{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px}
@@ -93,7 +94,7 @@
 <h2>Near misses <span class="dim">(H promotes · K keeps)</span></h2><div class="g" id="misses"></div>
 
 <div id="lb" class="modal">
- <div class="stage" id="lbStage"><img id="lbimg"></div>
+ <div class="stage"><img id="lbimg"></div>
  <div class="meta" id="lbmeta" style="max-width:960px;text-align:center"></div>
  <div class="toolbar">
   <button id="lbLoupe">Eye Loupe (Z)</button>
@@ -118,17 +119,26 @@
 
 <div id="toast"></div>
 <script>
-let S, genre = 'all', view = 'all', sortMode = 'rank', showParts = false;
+let S, sceneMap = new Map(), genre = 'all', view = 'all', sortMode = 'rank', showParts = false;
 let cards = [], cur = 0, curScene = null, alt = {}, undoStack = [];
 let loupe = false, loupePt = null, cmpSide = 1;
-let previewMap = null, previewTimer = null, previewSeq = 0, rsInitialized = false, reselecting = false;
+let previewSet = null, previewTimer = null, previewSeq = 0, rsInitialized = false, reselecting = false;
 let postChain = Promise.resolve(), inFlight = 0, statusTimer = null;
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const isRej = p => p.stars === -1 || p.rating === -1;
 const isKept = p => !!p.pick && !isRej(p);
-const frames = sc => S.photos.map((p, i) => ({...p, id: i})).filter(p => p.scene === sc)
+function rebuildSceneIndex() {
+  sceneMap = new Map();
+  S.photos.forEach((p, i) => {
+    p.id = i;
+    let list = sceneMap.get(p.scene);
+    if (!list) { list = []; sceneMap.set(p.scene, list); }
+    list.push(p);
+  });
+}
+const frames = sc => [...(sceneMap.get(sc) || [])]
   .sort((a, b) => (isKept(b) - isKept(a)) || ((a.tie || 'z').localeCompare(b.tie || 'z')) || (b.final - a.final));
 const stars = n => n > 0 ? '★'.repeat(n) + '☆'.repeat(5 - n) : n === -1 ? '<span class="flag">rejected</span>' : '';
 
@@ -141,11 +151,12 @@ function setSync(syncing) {
   const el = $('sync');
   el.textContent = syncing ? 'Saving…' : 'Saved';
   el.className = 'pill ' + (syncing ? 'sync' : 'ok');
+  if (!syncing && statusTimer) { clearInterval(statusTimer); statusTimer = null; }
   if (syncing && !statusTimer) {
     statusTimer = setInterval(async () => {
       try {
         const r = await fetch('/api/status'); const d = await r.json();
-        if (!d.syncing && inFlight === 0) { clearInterval(statusTimer); statusTimer = null; setSync(false); }
+        if (!d.syncing && inFlight === 0) setSync(false);
       } catch {}
     }, 600);
   }
@@ -188,7 +199,7 @@ function preloadNeighbors() {
 }
 
 function render() {
-  const scenes = [...new Set(S.photos.map(p => p.scene))];
+  const scenes = [...sceneMap.keys()];
   const sceneMeta = scenes.map(sc => {
     const fr = frames(sc);
     return {hero: fr[0], fr, keptN: fr.filter(isKept).length,
@@ -234,8 +245,8 @@ function render() {
   const card = (m, k) => {
     const fr = m.fr, h = m.hero, ai = Math.min(alt[h.scene] || 0, fr.length - 1), v = fr[ai];
     let prevCls = '';
-    if (previewMap) {
-      const willKeep = fr.some(p => previewMap.has(p.id));
+    if (previewSet) {
+      const willKeep = fr.some(p => previewSet.has(p.id));
       if (willKeep && m.keptN === 0) prevCls = 'prev-add';
       else if (!willKeep && m.keptN > 0) prevCls = 'prev-drop';
     }
@@ -333,38 +344,35 @@ function activePhoto() {
 }
 
 function pushUndo(scene) {
-  const patch = S.photos.map((p, i) => ({id: i, p})).filter(x => x.p.scene === scene)
-    .map(({id, p}) => ({id, pick: !!p.pick, rank: p.rank ?? null, tie: p.tie ?? null, stars: p.stars ?? null}));
+  const patch = (sceneMap.get(scene) || [])
+    .map(p => ({id: p.id, pick: !!p.pick, rank: p.rank ?? null, tie: p.tie ?? null, stars: p.stars ?? null}));
   undoStack.push(patch);
   if (undoStack.length > 40) undoStack.shift();
 }
 
-function relabelSceneLocal(sc) {
-  const same = S.photos.filter(q => q.scene === sc);
-  const picked = same.filter(isKept).sort((a, b) => ((a.tie || 'z').localeCompare(b.tie || 'z')) || (b.final - a.final));
-  if (picked.length <= 1) same.forEach(q => delete q.tie);
-  else {
-    const rk = Math.min(...picked.map(q => q.rank ?? 1e9));
-    picked.forEach((q, idx) => { q.rank = rk; q.tie = String.fromCharCode(97 + Math.min(idx, 25)); });
-    const keptSet = new Set(picked);
-    same.filter(q => !keptSet.has(q)).forEach(q => delete q.tie);
-  }
-}
-
-function enqueue(url, body, optimisticFn, opts={}) {
-  const backup = optimisticFn ? structuredClone(S) : null;
-  if (optimisticFn) { optimisticFn(); render(); }
+function enqueue(url, body, opts={}) {
   inFlight++; setSync(true);
   postChain = postChain.then(async () => {
     try {
       const r = await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
-      if (!r.ok) throw new Error(r.status);
+      if (!r.ok) throw new Error(String(r.status));
       const data = await r.json();
-      if (inFlight === 1 && data.photos) { S = data; render(); } // only replace full state when queue drains
-      setSync(!!data.syncing);
+      if (data.photos) { S = data; rebuildSceneIndex(); render(); }
+      else if (data.updated) {
+        for (const [id, obj] of Object.entries(data.updated)) {
+          const idx = +id;
+          obj.id = idx;
+          S.photos[idx] = obj;
+        }
+        S.rev = data.rev;
+        rebuildSceneIndex();
+        render();
+      }
+      setSync(!!data.syncing || inFlight > 1);
     } catch (e) {
-      if (backup) { S = backup; render(); }
-      toast('Not saved: run  uv run picker.py --review <folder>', true);
+      toast(e.message === '400' || e.message === '409'
+        ? `Request rejected (${e.message})`
+        : 'Not saved: run  uv run picker.py --review <folder>', true);
       if (inFlight <= 1) setSync(false);
     } finally {
       inFlight = Math.max(0, inFlight - 1);
@@ -376,64 +384,61 @@ function enqueue(url, body, optimisticFn, opts={}) {
 function doRate(p, st) {
   if (reselecting) return;
   pushUndo(p.scene);
-  enqueue('/api/rate', {id: p.id, stars: st}, () => { S.photos[p.id].stars = st || null; relabelSceneLocal(p.scene); });
+  enqueue('/api/rate', {id: p.id, stars: st});
 }
 
 function doHero(p) {
   if (reselecting) return;
   pushUndo(p.scene);
   alt[p.scene] = 0;
-  enqueue('/api/hero', {id: p.id}, () => {
-    const same = S.photos.filter(q => q.scene === p.scene);
-    const target = S.photos[p.id];
-    if (target.stars === -1) target.stars = null;
-    const old = same.find(q => isKept(q) && (!q.tie || q.tie === 'a')) || same.find(isKept);
-    if (old && old !== target) {
-      const rk = old.rank; delete old.rank; old.pick = false;
-      target.pick = true; target.rank = rk;
-      if (old.caption && !target.caption) target.caption = old.caption;
-    } else if (!old) {
-      target.pick = true; target.rank = 1 + Math.max(0, ...S.photos.map(q => q.rank || 0));
-    }
-    relabelSceneLocal(p.scene);
-  });
+  enqueue('/api/hero', {id: p.id});
 }
 
 function doKeep(p) {
   if (reselecting) return;
   pushUndo(p.scene);
-  const want = !isKept(S.photos[p.id]);
-  enqueue('/api/keep', {id: p.id, keep: want}, () => {
-    const same = S.photos.filter(q => q.scene === p.scene);
-    const target = S.photos[p.id];
-    if (want) {
-      if (target.stars === -1) target.stars = null;
-      const ex = same.find(isKept);
-      target.pick = true; target.rank = ex ? ex.rank : (1 + Math.max(0, ...S.photos.map(q => q.rank || 0)));
-    } else {
-      target.pick = false; delete target.rank; delete target.tie;
-    }
-    relabelSceneLocal(p.scene);
-  });
+  enqueue('/api/keep', {id: p.id, keep: !isKept(S.photos[p.id])});
 }
 
 function doUndo() {
   if (reselecting) return;
   const patch = undoStack.pop();
   if (!patch) return toast('Nothing to undo');
-  enqueue('/api/undo', {patch}, () => {
-    const scenes = new Set();
-    patch.forEach(item => {
-      const q = S.photos[item.id];
-      scenes.add(q.scene);
-      q.pick = item.pick;
-      if (item.rank != null) q.rank = item.rank; else delete q.rank;
-      if (item.tie) q.tie = item.tie; else delete q.tie;
-      q.stars = item.stars;
-    });
-    scenes.forEach(relabelSceneLocal);
-  });
+  enqueue('/api/undo', {patch});
   toast('Undid last change');
+}
+
+function focusCard(nextCur, scroll=true) {
+  cur = Math.max(0, Math.min(nextCur, cards.length - 1));
+  curScene = cards[cur] ? cards[cur].scene : null;
+  document.querySelector('.c.f')?.classList.remove('f');
+  const el = document.querySelector(`.c[data-k="${cur}"]`);
+  if (el) {
+    el.classList.add('f');
+    if (scroll) el.scrollIntoView({block: 'nearest'});
+  }
+  if ($('lb').classList.contains('on')) lightbox();
+  if ($('cmpModal').classList.contains('on')) renderCompare();
+  preloadNeighbors();
+}
+
+function updateCardAlt() {
+  const h = cards[cur]; if (!h) return;
+  const fr = frames(h.scene), ai = Math.min(alt[h.scene] || 0, fr.length - 1), v = fr[ai];
+  const el = document.querySelector(`.c[data-k="${cur}"]`);
+  if (el) {
+    el.classList.toggle('rej', isRej(v));
+    const img = el.querySelector(':scope > img');
+    if (img) img.src = '/thumb/' + v.id;
+    el.querySelectorAll('.alts img').forEach((im, idx) => im.classList.toggle('view', idx === ai));
+    const keptN = fr.filter(isKept).length;
+    const rBadge = h.pick ? `<b>#${h.rank}${h.tie || ''}</b> ` : '';
+    const multiBadge = keptN > 1 ? `<span class="tag kept">${keptN} kept</span>` : '';
+    const meta = el.querySelector('.meta');
+    if (meta) meta.innerHTML = `${rBadge}${multiBadge}${info(v)}`;
+  }
+  if ($('lb').classList.contains('on')) lightbox();
+  if ($('cmpModal').classList.contains('on')) renderCompare();
 }
 
 function schedulePreview() {
@@ -446,13 +451,13 @@ function schedulePreview() {
         body: JSON.stringify({topk: $('rsTopk').value.trim() || null, diversity: +$('rsDiv').value, burst_ties: $('rsTies').checked, apply: false})});
       if (seq !== previewSeq) return;
       if (!r.ok) {
-        previewMap = null; $('rsInfo').textContent = 'Invalid Top K / % value';
+        previewSet = null; $('rsInfo').textContent = 'Invalid Top K / % value';
         $('rsApply').style.display = 'none'; $('rsReset').style.display = 'none';
         return render();
       }
       const d = await r.json();
       if (seq !== previewSeq) return;
-      previewMap = new Map(d.picks.map(x => [x.id, x]));
+      previewSet = new Set(d.picks.map(x => x.id));
       $('rsInfo').textContent = `Preview: ${d.count} picks (green = add, red = drop)`;
       $('rsApply').style.display = 'inline-block'; $('rsReset').style.display = 'inline-block';
       render();
@@ -463,12 +468,12 @@ function schedulePreview() {
 $('rsTopk').addEventListener('input', schedulePreview);
 $('rsDiv').addEventListener('input', schedulePreview);
 $('rsTies').addEventListener('change', schedulePreview);
-$('rsReset').addEventListener('click', () => { previewSeq++; previewMap = null; $('rsInfo').textContent = ''; $('rsApply').style.display = 'none'; $('rsReset').style.display = 'none'; render(); });
+$('rsReset').addEventListener('click', () => { previewSeq++; previewSet = null; $('rsInfo').textContent = ''; $('rsApply').style.display = 'none'; $('rsReset').style.display = 'none'; render(); });
 $('rsApply').addEventListener('click', () => {
-  previewSeq++; previewMap = null; $('rsInfo').textContent = ''; $('rsApply').style.display = 'none'; $('rsReset').style.display = 'none';
+  previewSeq++; previewSet = null; $('rsInfo').textContent = ''; $('rsApply').style.display = 'none'; $('rsReset').style.display = 'none';
   undoStack = []; // pre-reselect undo patches no longer apply to the new selection
   reselecting = true;
-  enqueue('/api/reselect', {topk: $('rsTopk').value.trim() || null, diversity: +$('rsDiv').value, burst_ties: $('rsTies').checked, apply: true}, null, {
+  enqueue('/api/reselect', {topk: $('rsTopk').value.trim() || null, diversity: +$('rsDiv').value, burst_ties: $('rsTies').checked, apply: true}, {
     onDone: () => { reselecting = false; }
   });
   toast('Applied new selection (syncing folder in background)');
@@ -480,9 +485,11 @@ $('btnUndo').addEventListener('click', doUndo);
 $('btnSub').addEventListener('click', async () => {
   const n = prompt('How many top picks to export?', '25'); if (!n) return;
   const sz = prompt('Long-edge px? (2160 for Instagram/phone, 0 for full size)', '2160'); if (sz === null) return;
+  const cnt = Number(n), px = Number(sz);
+  if (!Number.isFinite(cnt) || cnt < 1 || !Number.isFinite(px) || px < 0) return toast('Enter valid numbers', true);
   toast('Exporting subset…');
   try {
-    const r = await fetch('/api/export-subset', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({count: +n, size: +sz})});
+    const r = await fetch('/api/export-subset', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({count: Math.round(cnt), size: Math.round(px)})});
     if (!r.ok) throw new Error(r.status);
     const d = await r.json();
     toast(`Exported ${d.count} photos → ${d.dir}`);
@@ -508,15 +515,19 @@ $('lbimg').addEventListener('click', e => {
 $('lb').addEventListener('click', e => { if (e.target === $('lb')) $('lb').classList.remove('on'); });
 
 document.addEventListener('click', e => {
+  if (e.target.tagName === 'BUTTON') e.target.blur(); // prevent Space/Enter re-activating toolbar buttons
   const v = e.target.dataset.v; if (v) { view = v; cur = 0; curScene = null; return render(); }
   const g = e.target.dataset.g; if (g) { genre = g; cur = 0; curScene = null; return render(); }
   const c = e.target.closest('.c'); if (!c) return;
-  cur = +c.dataset.k;
-  curScene = cards[cur] ? cards[cur].scene : null;
+  focusCard(+c.dataset.k, false);
   const a = e.target.dataset.a;
-  if (a != null) { const sc = S.photos[a].scene; alt[sc] = frames(sc).findIndex(p => p.id == a); }
-  else if (e.target.tagName === 'IMG') { loupe = false; loupePt = null; $('lb').classList.add('on'); }
-  render();
+  if (a != null) {
+    const sc = S.photos[a].scene;
+    alt[sc] = frames(sc).findIndex(p => p.id == a);
+    updateCardAlt();
+  } else if (e.target.tagName === 'IMG') {
+    loupe = false; loupePt = null; $('lb').classList.add('on'); lightbox(); preloadNeighbors();
+  }
 });
 
 document.addEventListener('keydown', e => {
@@ -526,33 +537,50 @@ document.addEventListener('keydown', e => {
   const v = activePhoto(); if (!v) return;
   const k = e.key.toLowerCase(), fr = frames(v.scene), n = fr.length;
   const inCmp = $('cmpModal').classList.contains('on');
-  if (k === 'arrowright') { cur = Math.min(cur + 1, cards.length - 1); curScene = cards[cur]?.scene ?? null; }
-  else if (k === 'arrowleft') { cur = Math.max(cur - 1, 0); curScene = cards[cur]?.scene ?? null; }
-  else if (k === 'arrowdown') {
+  if (k === 'arrowright') { e.preventDefault(); return focusCard(cur + 1); }
+  if (k === 'arrowleft') { e.preventDefault(); return focusCard(cur - 1); }
+  if (k === 'arrowdown') {
+    e.preventDefault();
     if (inCmp && n > 1) alt[v.scene] = 1 + ((Math.max(1, alt[v.scene] || 1) - 1 + 1) % (n - 1));
     else alt[v.scene] = ((alt[v.scene] || 0) + 1) % n;
+    return updateCardAlt();
   }
-  else if (k === 'arrowup') {
+  if (k === 'arrowup') {
+    e.preventDefault();
     if (inCmp && n > 1) alt[v.scene] = 1 + ((Math.max(1, alt[v.scene] || 1) - 1 - 1 + (n - 1)) % (n - 1));
     else alt[v.scene] = ((alt[v.scene] || 0) - 1 + n) % n;
+    return updateCardAlt();
   }
-  else if (k === ' ' || k === 'enter') { $('cmpModal').classList.remove('on'); $('lb').classList.toggle('on'); }
-  else if (k === 'escape') { $('lb').classList.remove('on'); $('cmpModal').classList.remove('on'); loupe = false; }
-  else if (k === 'c') { if (inCmp) $('cmpModal').classList.remove('on'); else openCompare(); return; }
-  else if (k === 'z') { loupe = !loupe; loupePt = null; }
-  else if (k === 'i') { showParts = !showParts; }
-  else if (k === 'u') { return doUndo(); }
-  else if (k === 'h') return doHero(v);
-  else if (k === 'k') return doKeep(v);
-  else if (k === 'x') return doRate(v, v.stars === -1 ? 0 : -1);
-  else if ('012345'.includes(k) && k.length === 1) return doRate(v, +k);
-  else return;
-  e.preventDefault(); render();
-  document.querySelector('.c.f')?.scrollIntoView({block: 'nearest'});
+  if (k === ' ' || k === 'enter') {
+    e.preventDefault();
+    $('cmpModal').classList.remove('on');
+    $('lb').classList.toggle('on');
+    if ($('lb').classList.contains('on')) { lightbox(); preloadNeighbors(); }
+    return;
+  }
+  if (k === 'escape') {
+    e.preventDefault();
+    $('lb').classList.remove('on'); $('cmpModal').classList.remove('on'); loupe = false;
+    return;
+  }
+  if (k === 'c') { e.preventDefault(); if (inCmp) $('cmpModal').classList.remove('on'); else openCompare(); return; }
+  if (k === 'z') {
+    e.preventDefault(); loupe = !loupe; loupePt = null;
+    if ($('lb').classList.contains('on')) lightbox();
+    if (inCmp) renderCompare();
+    return;
+  }
+  if (k === 'i') { e.preventDefault(); showParts = !showParts; return render(); }
+  if (k === 'u') return doUndo();
+  if (k === 'h') return doHero(v);
+  if (k === 'k') return doKeep(v);
+  if (k === 'x') return doRate(v, v.stars === -1 ? 0 : -1);
+  if ('012345'.includes(k) && k.length === 1) return doRate(v, +k);
 });
 
 fetch('/api/state').then(r => r.json()).then(s => {
   S = s;
+  rebuildSceneIndex();
   if (s.diversity != null) { $('rsDiv').value = s.diversity; $('rsDivVal').textContent = (+s.diversity).toFixed(1); }
   if (s.burst_ties) $('rsTies').checked = true;
   render();

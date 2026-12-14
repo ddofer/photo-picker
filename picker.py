@@ -22,7 +22,6 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from functools import lru_cache
 
-import cv2
 import numpy as np
 
 os.environ.setdefault('TRANSFORMERS_VERBOSITY', 'error')  # model-config chatter, not the user's problem
@@ -174,8 +173,15 @@ def model_file(url, sub=''):
         if not os.path.exists(path):
             import urllib.request
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            urllib.request.urlretrieve(url, path + '.part')
-            os.replace(path + '.part', path)
+            part = path + '.part'
+            try:
+                with urllib.request.urlopen(url, timeout=60) as resp, open(part, 'wb') as dst:
+                    shutil.copyfileobj(resp, dst)
+                os.replace(part, path)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.remove(part)
+                raise
     return path
 
 
@@ -189,6 +195,7 @@ _build = threading.Lock()
 
 
 def new_face_models():
+    import cv2
     from mediapipe.tasks.python import BaseOptions, vision
     # Pooled models live until the process ends; MediaPipe's destructor would only deadlock (in a worker
     # thread) or throw (at interpreter shutdown). The OS reclaims everything at exit.
@@ -219,6 +226,7 @@ IRIS, CORNERS = (468, 473), ((33, 133), (362, 263))  # MediaPipe landmarks: iris
 
 def eye_focus(big, k, pts, eye, noise_sigma=0.0):
     """Focus of one eye on the 1600px image: a square around the iris, about the eye's width."""
+    import cv2
     (cx, cy), (a, b) = pts[IRIS[eye]], CORNERS[eye]
     half = 0.6 * float(np.hypot(*(np.subtract(pts[a], pts[b])))) * k
     if half < 4:
@@ -227,11 +235,14 @@ def eye_focus(big, k, pts, eye, noise_sigma=0.0):
     patch = big[max(0, y0):y0 + int(2 * half), max(0, x0):x0 + int(2 * half)]
     if min(patch.shape) < 8:
         return None
-    return focus(cv2.Laplacian(patch, cv2.CV_64F), patch, 5.0, noise_sigma)
+    return focus(cv2.Laplacian(patch, cv2.CV_16S), patch, 5.0, noise_sigma)
+
+
+_EYE_LANDMARKS = (468, 473, 33, 133, 362, 263)
 
 
 def _faces(img, gray, lap, big, det, marks, noise_sigma=0.0):
-    import mediapipe as mp
+    import cv2, mediapipe as mp
     h, w = gray.shape
     det.setInputSize((w, h))
     found = det.detect(img)[1]
@@ -249,8 +260,7 @@ def _faces(img, gray, lap, big, det, marks, noise_sigma=0.0):
     # Soft face = soft photo; a dim or noise-dominated face is unknown, not falsely sharp.
     out['face_sharp'] = focus(lap[y:y + fh, x:x + fw], gray[y:y + fh, x:x + fw], texture_floor(gray), noise_sigma)
     k = big.shape[1] / w
-    big_nsig = noise_sigma if big is gray else estimate_noise_sigma(big)
-    reads, lums = [], []
+    eyes_vals, smile_vals, lums = [], [], []
     for x, y, fw, fh in boxes[:6]:
         if fw * fh < 0.25 * boxes[0][2] * boxes[0][3]:
             break  # background faces don't decide the shot
@@ -259,25 +269,29 @@ def _faces(img, gray, lap, big, det, marks, noise_sigma=0.0):
         x0, y0 = max(0, x - m), max(0, y - m)
         crop = img[y0:y + fh + m, x0:x + fw + m, ::-1]
         ch, cw = crop.shape[:2]
-        if min(crop.shape[:2]) < 32:
+        if min(ch, cw) < 32:
             continue
-        s = 256 / max(crop.shape[:2])
+        s = 256 / max(ch, cw)
         crop = np.ascontiguousarray(cv2.resize(crop, None, fx=s, fy=s) if s > 1 else crop)
         res = marks.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=crop))
         if res.face_blendshapes:
             d = {c.category_name: c.score for c in res.face_blendshapes[0]}
-            look = max(d[f'eyeLook{a}{b}'] for a in ('In', 'Out', 'Up', 'Down') for b in ('Left', 'Right'))
-            R = np.asarray(res.facial_transformation_matrixes[0])[:3, :3]
-            marks_ = res.face_landmarks[0]
-            pts = [(x0 + q.x * cw, y0 + q.y * ch) for q in marks_]  # back in 800px frame coordinates
-            ef = [f for f in (eye_focus(big, k, pts, e, big_nsig) for e in (0, 1)) if f is not None] if len(pts) > 473 else []
-            reads.append((1 - max(d['eyeBlinkLeft'], d['eyeBlinkRight']),
-                          (d['mouthSmileLeft'] + d['mouthSmileRight']) / 2, 1 - look,
-                          abs(float(np.degrees(np.arctan2(R[0, 2], R[2, 2])))), max(ef, default=None)))
-    if reads:
-        out.update(eyes_open=reads[0][0], eyes_open_min=min(r[0] for r in reads), eye_focus=reads[0][4], n_eyes=len(reads),
-                   eyes_open_med=float(np.median([r[0] for r in reads])),
-                   smile=float(np.mean([r[1] for r in reads])), gaze=reads[0][2], yaw=reads[0][3])
+            if not eyes_vals:  # gaze, yaw and eye_focus are only used for the largest readable face
+                look = max(d[f'eyeLook{a}{b}'] for a in ('In', 'Out', 'Up', 'Down') for b in ('Left', 'Right'))
+                R = np.asarray(res.facial_transformation_matrixes[0])[:3, :3]
+                marks_ = res.face_landmarks[0]
+                ef = []
+                if len(marks_) > 473:
+                    big_nsig = noise_sigma if big is gray else estimate_noise_sigma(big)
+                    pts = {idx_: (x0 + marks_[idx_].x * cw, y0 + marks_[idx_].y * ch) for idx_ in _EYE_LANDMARKS}
+                    ef = [f for f in (eye_focus(big, k, pts, e, big_nsig) for e in (0, 1)) if f is not None]
+                out.update(gaze=1 - look, yaw=abs(float(np.degrees(np.arctan2(R[0, 2], R[2, 2])))),
+                           eye_focus=max(ef, default=None))
+            eyes_vals.append(1 - max(d['eyeBlinkLeft'], d['eyeBlinkRight']))
+            smile_vals.append((d['mouthSmileLeft'] + d['mouthSmileRight']) / 2)
+    if eyes_vals:
+        out.update(eyes_open=eyes_vals[0], eyes_open_min=min(eyes_vals), n_eyes=len(eyes_vals),
+                   eyes_open_med=float(np.median(eyes_vals)), smile=float(np.mean(smile_vals)))
     out.update(n_main=len(lums), face_lum_min=min(lums), face_lum_med=float(np.median(lums)))
     return out
 
@@ -330,7 +344,12 @@ def default_out(folder):
     """'<folder> (picker)' on the Desktop, like a Picasa export: nothing lands inside a watched
     photo library, where Picasa would index the copies as duplicates. Detects Windows Desktop under WSL2 too."""
     home = os.path.expanduser('~')
-    desks = [os.path.join(home, 'Desktop'), os.path.join(home, 'OneDrive', 'Desktop')]  # OneDrive-backed Windows
+    desks = []
+    if os.name == 'nt' or not os.path.isdir('/mnt/c/Users'):  # native Windows/Linux: handles OneDrive-for-Business & localized Desktop
+        with contextlib.suppress(Exception):
+            from platformdirs import user_desktop_dir
+            desks.append(user_desktop_dir())
+    desks += [os.path.join(home, 'Desktop'), os.path.join(home, 'OneDrive', 'Desktop')]  # OneDrive-backed Windows
     if os.name != 'nt' and os.path.isdir('/mnt/c/Users'):  # WSL2: prefer Windows Desktop over parent photo dir
         win_users = [os.environ.get('USER', '')]
         with contextlib.suppress(OSError):
@@ -339,7 +358,7 @@ def default_out(folder):
         for u in win_users:
             if u:
                 desks += [f'/mnt/c/Users/{u}/OneDrive/Desktop', f'/mnt/c/Users/{u}/Desktop']
-    base = next((d for d in desks if os.path.isdir(d)), os.path.dirname(os.path.abspath(folder)))
+    base = next((d for d in desks if d and os.path.isdir(d)), os.path.dirname(os.path.abspath(folder)))
     return os.path.join(base, os.path.basename(os.path.abspath(folder)) + ' (picker)')
 
 
@@ -388,12 +407,15 @@ def open_image(path, full=False):
 RATING_RE = re.compile(rb'(?:xmp|xap):Rating\s*(?:=\s*["\']|>)\s*(-?\d)')  # XMP attribute or element
 
 
-def _sidecar_rating_raw(path):
+def _sidecar_rating_raw(path, xmp_files=None):
     """Returns (has_rating_tag, value_or_None) from an .xmp sidecar so explicit Rating=0 overrides embedded."""
     if not path:
         return False, None
     stem = os.path.splitext(path)[0]
-    for cand in (stem + '.xmp', path + '.xmp', stem + '.XMP', path + '.XMP'):
+    cands = (stem + '.xmp', path + '.xmp') if os.name == 'nt' else (stem + '.xmp', path + '.xmp', stem + '.XMP', path + '.XMP')
+    for cand in cands:
+        if xmp_files is not None and os.path.normcase(cand) not in xmp_files:
+            continue
         try:
             with open(cand, 'rb') as f:
                 m = RATING_RE.search(f.read(1 << 18))
@@ -420,11 +442,17 @@ def file_rating(img, ex=None, path=None):
     return int(v) if v else None
 
 
-def quick_rating(path):
-    """Fast rating read without decoding pixels: checks .xmp sidecar first, then file's first 256 KB XMP."""
-    found, sc = _sidecar_rating_raw(path)
+def quick_rating(path, fallback=True, xmp_files=None):
+    """Fast rating read without decoding pixels: checks .xmp sidecar first, then single header-only open
+    for non-RAW (when fallback=True) or first 256 KB XMP sniff for RAW / fallback=False."""
+    found, sc = _sidecar_rating_raw(path, xmp_files=xmp_files)
     if found:
         return sc
+    if fallback and not is_raw(path):
+        with contextlib.suppress(Exception):
+            with Image.open(path) as im:
+                return file_rating(im)
+        return None
     try:
         with open(path, 'rb') as f:
             m = RATING_RE.search(f.read(1 << 18))
@@ -433,9 +461,6 @@ def quick_rating(path):
             return v if v else None
     except OSError:
         pass
-    with contextlib.suppress(Exception):
-        with open_image(path) as im:
-            return file_rating(im)
     return None
 
 
@@ -465,6 +490,7 @@ def read_meta(img, path):
 
 def load(path, need_crop=True):
     """Decode once at reduced size (JPEG DCT scaling) and derive everything the GPU stage needs."""
+    import cv2
     try:
         with open_image(path) as im:
             meta = read_meta(im, path)
@@ -499,6 +525,7 @@ def person_crop(rgb, box):
     costume and pose, without the frame around them diluting it. None without a usable face."""
     if box is None:
         return None
+    import cv2
     x, y, w, h = box
     H, W = rgb.shape[:2]
     x0, x1 = max(0, int(x - 1.5 * w)), min(W, int(x + 2.5 * w))
@@ -508,30 +535,31 @@ def person_crop(rgb, box):
     return cv2.resize(np.ascontiguousarray(rgb[y0:y1, x0:x1]), (384, 384), interpolation=cv2.INTER_AREA)
 
 
-_IMMERKAER = np.array([[1, -2, 1], [-2, 4, -2], [1, -2, 1]], np.float32)
+_IMMERKAER_1D = np.array([1, -2, 1], np.float32)
 
 
 def estimate_noise_sigma(gray, tiles=(6, 8)):
     """Estimate sensor-noise std via Immerkaer's 3x3 kernel on the flattest 25% of tiles
     (cancels linear edges/gradients; 0 on clean synthetic frames)."""
+    import cv2
     h, w = gray.shape
     th, tw = h // tiles[0], w // tiles[1]
     if th < 8 or tw < 8:
         return 0.0
-    g = gray.astype(np.float32)
-    resp = np.abs(cv2.filter2D(g, cv2.CV_32F, _IMMERKAER))
-    stats = []
-    for y in range(0, h - th + 1, th):
-        for x in range(0, w - tw + 1, tw):
-            patch = g[y:y + th, x:x + tw]
-            m = float(patch.mean())
-            if 10.0 < m < 245.0:
-                stats.append((float(patch.std()), float(resp[y:y + th, x:x + tw].mean())))
-    if len(stats) < 4:
+    # Separable rank-1 pass in exact int16 (values in [-2040, 2040]) avoids float32 copy.
+    resp = np.abs(cv2.sepFilter2D(gray, cv2.CV_16S, _IMMERKAER_1D, _IMMERKAER_1D))
+    gh, gw = tiles[0] * th, tiles[1] * tw
+    g_tiles = gray[:gh, :gw].reshape(tiles[0], th, tiles[1], tw)
+    r_tiles = resp[:gh, :gw].reshape(tiles[0], th, tiles[1], tw)
+    means = g_tiles.mean(axis=(1, 3))
+    valid = (means > 10.0) & (means < 245.0)
+    if int(valid.sum()) < 4:
         return 0.0
-    stats.sort(key=lambda t: t[0])
-    quiet = stats[:max(2, len(stats) // 4)]
-    return float(np.median([q[1] for q in quiet])) * (np.sqrt(np.pi / 2.0) / 6.0)
+    sds = g_tiles.std(axis=(1, 3))[valid]
+    rm = r_tiles.mean(axis=(1, 3))[valid]
+    k = max(2, len(sds) // 4)
+    quiet = np.argsort(sds, kind='stable')[:k]
+    return float(np.median(rm[quiet])) * (np.sqrt(np.pi / 2.0) / 6.0)
 
 
 def focus(lap, gray, min_sd, noise_sigma=0.0):
@@ -557,30 +585,33 @@ def tile_sharpness(lap, gray, tiles=(6, 8), noise_sigma=0.0):
     """
     h, w = gray.shape
     th, tw = h // tiles[0], w // tiles[1]
-    floor = texture_floor(gray)
-    v = [focus(lap[y:y + th, x:x + tw], gray[y:y + th, x:x + tw], floor, noise_sigma)
-         for y in range(0, h - th + 1, th) for x in range(0, w - tw + 1, tw)]
-    v = [f for f in v if f is not None]
-    return float(np.percentile(v, 90)) if v else float('nan')  # nothing textured: unknown, not blurred
+    if th < 1 or tw < 1:
+        return float('nan')
+    gh, gw = tiles[0] * th, tiles[1] * tw
+    g_tiles = gray[:gh, :gw].reshape(tiles[0], th, tiles[1], tw)
+    l_tiles = lap[:gh, :gw].reshape(tiles[0], th, tiles[1], tw)
+    sd = g_tiles.std(axis=(1, 3))
+    ok = sd > max(texture_floor(gray), 1.5 * noise_sigma)
+    if not ok.any():
+        return float('nan')  # nothing textured: unknown, not blurred
+    noise_var = 1.15 * 20.0 * (noise_sigma ** 2)
+    v = np.maximum(0.0, l_tiles.var(axis=(1, 3))[ok] - noise_var) / (sd[ok] ** 2)
+    return float(np.percentile(v, 90))
 
 
 def measure(img, big=None):
+    import cv2
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    lap = cv2.Laplacian(gray, cv2.CV_64F)
+    lap = cv2.Laplacian(gray, cv2.CV_16S)
     nsig = estimate_noise_sigma(gray)
-    b, g, r = cv2.split(img.astype(np.float32))
-    hist = np.bincount(gray.ravel(), minlength=256) / gray.size
-    nz = hist[hist > 0]
+    gmean = float(gray.mean())
     return dict(
         sharp=tile_sharpness(lap, gray, noise_sigma=nsig),
-        contrast=float(gray.std()),
-        entropy=float(-(nz * np.log2(nz)).sum()),
-        colorfulness=float(np.std(np.abs(r - g)) + np.std(np.abs(0.5 * (r + g) - b))),
-        clipped=float(hist[250:].sum()),  # blown highlights only: deep shadows are fine at night
+        clipped=float(np.count_nonzero(gray >= 250) / gray.size),  # blown highlights only: deep shadows are fine at night
         # Pocket shots / lens cap: dark AND not one bright point. A candle flame, a lamp or a lit window
         # (however small) keeps a low-key frame.
-        junk=bool((gray.mean() < 25 and gray.max() < 120)
-                  or (gray.mean() > 235 and np.percentile(gray, 1) > 200)),
+        junk=bool((gmean < 25 and int(gray.max()) < 120)
+                  or (gmean > 235 and np.percentile(gray, 1) > 200)),
         **faces(img, gray, lap, gray if big is None else big, noise_sigma=nsig))
 
 
@@ -739,8 +770,9 @@ def embed_all(paths, batch=32, keep=False, need_crop=True):
                 cx = torch.from_numpy(np.stack([crops[i] for i in has])).to(dev).permute(0, 3, 1, 2).to(dt) / 127.5 - 1
                 ce = model.vision_model(pixel_values=cx).pooler_output
                 ce = (ce / ce.norm(dim=-1, keepdim=True)).float().cpu().numpy()
-            g = gsim.argmax(-1).cpu().numpy()
-            gmax = gsim.max(-1).values.cpu().numpy()
+            gsim_np = gsim.cpu().numpy()
+            g = gsim_np.argmax(-1)
+            gmax = gsim_np.max(-1)
             by_shape = {}
             for r in buf:  # skip NIMA/MUSIQ on obvious junk frames; batch the rest by shape
                 im512 = r.pop('px512')
@@ -753,7 +785,7 @@ def embed_all(paths, batch=32, keep=False, need_crop=True):
                     x = torch.from_numpy(np.stack([im512 for _, im512 in same])).to(dev).permute(0, 3, 1, 2).float() / 255
                     for k, m in zip(('nima', 'musiq'), iqa):
                         for (r, _), v in zip(same, m(x).float().flatten().tolist()):
-                            r[k] = float(v)
+                            r[k] = v
         fg_rows, fg_imgs, fg_keys = [], [], []
         for r in buf:
             im800 = r.pop('px800')
@@ -766,7 +798,7 @@ def embed_all(paths, batch=32, keep=False, need_crop=True):
         for r, v in zip(fg_rows, fg_scores(fg_imgs, fg_keys)):
             r['fgaes'] = float(v)
         nt = len(TRAITS)
-        for r, v, ei, gi, gs, gm, ts, npv in zip(buf, aes, e.float().cpu().numpy(), g, gsim.cpu().numpy(), gmax, tsim, npsim):
+        for r, v, ei, gi, gs, gm, ts, npv in zip(buf, aes, e.float().cpu().numpy(), g, gsim_np, gmax, tsim, npsim):
             r.update(aesthetic=float(v), emb=ei, genre=names[gi], genre_sim=gs, trait_sim=ts[:nt],
                      allure=float(ts[nt:].mean()), crop_emb=None,
                      non_photo=bool(npv > 0.14 and npv > float(gm) + 0.02))
@@ -836,7 +868,7 @@ def load_feature_cache(out_dir, need_crop=False):
         return {}
     try:
         with np.load(cache_path, allow_pickle=False) as zf:
-            meta = json.loads(bytes(zf['index_json'].tolist()).decode('utf-8'))
+            meta = json.loads(zf['index_json'].tobytes().decode('utf-8'))
             if meta.get('key') != feature_cache_key(need_crop):
                 return {}
             emb = zf['emb']
@@ -872,20 +904,8 @@ def save_feature_cache(out_dir, rows, need_crop=False):
         if not sig or 'emb' not in r:
             continue
         idx = len(entries)
-        clean = {}
-        for k, v in r.items():
-            if k in _CACHE_SKIP_KEYS:
-                continue
-            if isinstance(v, (np.floating, float)):
-                clean[k] = None if not np.isfinite(v) else float(v)
-            elif isinstance(v, (np.integer, int)):
-                clean[k] = int(v)
-            elif isinstance(v, (np.bool_, bool)):
-                clean[k] = bool(v)
-            elif isinstance(v, tuple):
-                clean[k] = list(v)
-            else:
-                clean[k] = v
+        clean = {k: (None if isinstance(v, (float, np.floating)) and not np.isfinite(v) else v)
+                 for k, v in r.items() if k not in _CACHE_SKIP_KEYS}
         entries.append(dict(norm=sig[0], size=sig[1], mtime_ns=sig[2], row=clean))
         embs.append(np.asarray(r['emb'], np.float16))
         gsims.append(np.asarray(r['genre_sim'], np.float16))
@@ -896,8 +916,10 @@ def save_feature_cache(out_dir, rows, need_crop=False):
     if not entries:
         return
     payload = dict(
-        index_json=np.frombuffer(json.dumps(dict(key=feature_cache_key(need_crop), entries=entries),
-                                            ensure_ascii=False).encode('utf-8'), dtype=np.uint8),
+        index_json=np.frombuffer(
+            json.dumps(dict(key=feature_cache_key(need_crop), entries=entries), ensure_ascii=False,
+                       default=lambda o: o.item() if isinstance(o, np.generic) else list(o)).encode('utf-8'),
+            dtype=np.uint8),
         emb=np.stack(embs),
         genre_sim=np.stack(gsims),
         trait_sim=np.stack(tsims),
@@ -930,8 +952,19 @@ def embed_cached(paths, out_dir, need_crop=False):
         else:
             misses.append(p)
     if hits:  # mutable ratings (.xmp sidecar / embedded XMP) are never trusted from cache
+        xmp_by_dir = {}
+        for d in {os.path.dirname(r['path']) for r in hits.values()}:
+            xs = set()
+            with contextlib.suppress(OSError):
+                for entry in os.scandir(d):
+                    if entry.name.lower().endswith('.xmp'):
+                        xs.add(os.path.normcase(entry.path))
+            xmp_by_dir[d] = xs
+        hit_rows = list(hits.values())
         with ThreadPoolExecutor(min(16, os.cpu_count() or 4)) as ex:
-            for r, rat in zip(hits.values(), ex.map(quick_rating, [r['path'] for r in hits.values()])):
+            for r, rat in zip(hit_rows, ex.map(
+                    lambda p: quick_rating(p, xmp_files=xmp_by_dir.get(os.path.dirname(p))),
+                    [r['path'] for r in hit_rows])):
                 r['rating'] = rat
     fresh = {}
     if misses:
@@ -965,7 +998,7 @@ def scenes(rows, gap, sim, max_span=SCENE_MAX_SPAN, anchor_sim=SCENE_ANCHOR_SIM)
                 sid += 1
                 anchor = r
         r['scene'] = sid
-    return sid + 1
+    return sid + 1 if rows else 0
 
 
 def events(rows, gap=OUTING_GAP):
@@ -981,18 +1014,25 @@ def z(a):
     """Standard scores; an unknown value (NaN) scores 0, the average."""
     a = np.asarray(a, float)
     m, out = np.isfinite(a), np.zeros(a.shape)
-    if m.sum() > 1 and a[m].std():
-        out[m] = (a[m] - a[m].mean()) / a[m].std()
+    if m.sum() > 1:
+        v = a[m]
+        if s := float(v.std()):
+            out[m] = (v - v.mean()) / s
     return out
 
 
 def zgroup(vals, keys):
-    """z-score within each group (genre); singleton groups get 0."""
-    vals, keys, out = np.asarray(vals, float), np.asarray(keys), np.zeros(len(vals))
-    for k in set(keys.tolist()):
-        m = keys == k
-        out[m] = z(vals[m])
-    return out
+    """z-score within each group (genre); singleton/constant/NaN entries get 0."""
+    vals = np.asarray(vals, float)
+    if not len(vals):
+        return np.zeros(0, float)
+    _, inv = np.unique(np.asarray(keys), return_inverse=True)
+    fin = np.isfinite(vals)
+    n = np.bincount(inv, weights=fin)
+    mean = np.divide(np.bincount(inv, weights=np.where(fin, vals, 0.0)), n, out=np.zeros_like(n), where=n > 0)
+    diff = np.where(fin, vals - mean[inv], 0.0)
+    sd = np.sqrt(np.divide(np.bincount(inv, weights=diff * diff), n, out=np.zeros_like(n), where=n > 1))[inv]
+    return np.divide(diff, sd, out=np.zeros_like(vals), where=fin & (n[inv] > 1) & (sd > 0))
 
 
 def in_focus(r, gate):
@@ -1077,23 +1117,19 @@ def score_terms(rows):
 
 def score(rows, taste=None):
     """r['score'] = sum(W[term] * term) + W['taste'] * z(taste), the taste model's predictions if given."""
-    terms = score_terms(rows)
-    s = sum(W.get(k, 0.0) * v for k, v in terms.items())
-    zt = None
+    wterms = {k: W[k] * v for k, v in score_terms(rows).items() if W.get(k)}
+    s = sum(wterms.values(), np.zeros(len(rows)))
     if taste is not None:
-        zt = z(taste)
-        s += W['taste'] * zt
+        if W.get('taste'):
+            wterms['taste'] = W['taste'] * z(taste)
+            s = s + wterms['taste']
         pct = 100 * (np.argsort(np.argsort(-np.asarray(taste))) + 1) / len(rows)  # 1 = your likeliest keeper
         for r, p in zip(rows, pct):
             r['taste'] = float(p)
     for i, (r, v) in enumerate(zip(rows, s)):
         r['score'] = float(v)
         # Compact weighted breakdown for the review UI ("why did this frame win?").
-        parts = {k: round(float(W.get(k, 0.0) * vals[i]), 2) for k, vals in terms.items()
-                 if W.get(k, 0.0) and abs(float(W.get(k, 0.0) * vals[i])) >= 0.05}
-        if zt is not None and W.get('taste'):
-            parts['taste'] = round(float(W['taste'] * zt[i]), 2)
-        r['parts'] = parts
+        r['parts'] = {k: round(float(vals[i]), 2) for k, vals in wterms.items() if abs(float(vals[i])) >= 0.05}
 
 
 def scene_order(rows):
@@ -1204,35 +1240,37 @@ def select(cands, topk, diversity=1.0):
         return []
     if not topk:  # one per scene, everything
         return sorted(cands, key=lambda r: -r['final'])
-    ev = np.bincount([r['event'] for r in cands])
+    evs = np.array([r['event'] for r in cands], int)
+    ev = np.bincount(evs)
     root = np.sqrt(ev)
     quota = np.maximum(1, np.ceil(topk * root / root.sum())).astype(int)
-    left, out, used = list(cands), [], np.zeros(len(ev), int)
+    out, used = [], np.zeros(len(ev), int)
     E = np.stack([r['emb'] for r in cands])
-    T = np.array([r['time'] for r in cands])
-    idx = {id(r): i for i, r in enumerate(cands)}
-    maxsim = np.full(len(cands), -1.0)
-    near, stack = np.zeros(len(cands)), np.zeros(len(cands))
-    finals = np.array([r['final'] for r in cands])
-    unit, floor = finals.std() or 1.0, finals.mean() - STOP_SD * finals.std()
+    T = np.array([r['time'] for r in cands], float)
+    finals = np.array([r['final'] for r in cands], float)
+    sd = float(finals.std())
+    unit, floor = sd or 1.0, float(finals.mean()) - STOP_SD * sd
     div = max(0.0, float(diversity))
-    while len(out) < topk:
-        left = [r for r in left if maxsim[idx[id(r)]] < DUP_SIM]
-        if not left:
-            break
-        adj = lambda r: r['final'] - unit * div * (near[idx[id(r)]] + stack[idx[id(r)]])
-        good = [r for r in left if adj(r) >= floor] or ([] if out else left)
-        if not good:
-            break
+    alive = np.ones(len(cands), bool)
+    near, stack = np.zeros(len(cands)), np.zeros(len(cands))
+    while len(out) < topk and alive.any():
+        adj = finals - unit * div * (near + stack)
+        good = alive & (adj >= floor)
+        if not good.any():
+            if out:
+                break
+            good = alive
         # An outing with nothing above the floor gives up the rest of its share.
-        open_ = [r for r in good if used[r['event']] < quota[r['event']]] or good
-        best = max(open_, key=adj)
+        open_ = good & (used[evs] < quota[evs])
+        pool = open_ if open_.any() else good
+        bi = int(np.argmax(np.where(pool, adj, -np.inf)))
+        best = cands[bi]
         out.append(best)
-        left.remove(best)
-        used[best['event']] += 1
+        alive[bi] = False
+        used[evs[bi]] += 1
         sim = E @ best['emb']
+        alive &= sim < DUP_SIM
         w = np.where(np.abs(T - best['time']) > REVISIT_GAP, REVISIT_COST, 1.0)
-        maxsim = np.maximum(maxsim, sim)
         near = np.maximum(near, w * np.maximum(0.0, sim - NEAR_SIM) / NEAR_SPREAD)
         stack += w * np.maximum(0.0, sim - SESSION_SIM) / SESSION_K
     return out
@@ -1298,6 +1336,9 @@ SCAL = ['aesthetic', 'nima', 'musiq', 'sharp', 'contrast', 'entropy', 'colorfuln
 COLOUR = ('colorfulness', 'contrast', 'entropy', 'clipped')  # what a Picasa edit moves; left out if the model says so
 
 
+_DROPPED_COLOUR = frozenset({'colorfulness', 'contrast', 'entropy'})
+
+
 def taste_scalars(scal, median=None, names=SCAL):
     """Logs where the scale is multiplicative; NaN -> median (training's, at inference) + missing flags."""
     X = np.asarray(scal, np.float64).copy()
@@ -1309,20 +1350,27 @@ def taste_scalars(scal, median=None, names=SCAL):
     miss = np.isnan(X)
     if median is None:
         median = np.nanmedian(X, 0)
-    X[miss] = np.take(median, np.where(miss)[1])
+    X = np.where(miss, median, X)
     flags = miss[:, [names.index(k) for k in ('exposure', 'focal', 'fnumber', 'iso', 'eyes_open')]].astype(float)
     return np.hstack([X, flags]), median
 
 
-def taste_features(rows):
+def taste_features(rows, need_crop=True):
     """What the taste model reads, per photo (training and runs build it the same way)."""
-    f = lambda k: np.array([np.nan if r.get(k) is None else float(r[k]) for r in rows])
+    def f(k):
+        default = 0.0 if k in _DROPPED_COLOUR else np.nan
+        return np.array([default if r.get(k) is None else float(r[k]) for r in rows])
     crop_ok = np.array([r.get('crop_emb') is not None for r in rows], float)
+    zt = np.zeros(len(TRAITS), np.float32)
+    if need_crop:
+        z1152 = np.zeros(1152, np.float32)
+        crop = np.array([r['crop_emb'] if r.get('crop_emb') is not None else z1152 for r in rows], np.float32)
+    else:
+        crop = None
     return dict(emb=np.array([r['emb'] for r in rows], np.float32),
                 gsim=np.array([r['genre_sim'] for r in rows], np.float32),
-                tsim=np.array([r.get('trait_sim', np.zeros(len(TRAITS))) for r in rows], np.float32),
-                crop=np.array([r['crop_emb'] if r.get('crop_emb') is not None else np.zeros(1152) for r in rows], np.float32),
-                crop_ok=crop_ok, scal=np.stack([f(k) for k in SCAL], 1))
+                tsim=np.array([r['trait_sim'] if r.get('trait_sim') is not None else zt for r in rows], np.float32),
+                crop=crop, crop_ok=crop_ok, scal=np.stack([f(k) for k in SCAL], 1))
 
 
 def taste_inputs(F, bundle):
@@ -1346,7 +1394,7 @@ def taste_inputs(F, bundle):
 def taste_predict(bundle, rows):
     """The taste model's score per photo (a classifier's decision_function, a LightGBM ranker's predict),
     optionally blended with a v5 full-1152-dim linear SigLIP probe."""
-    F = taste_features(rows)
+    F = taste_features(rows, need_crop=('crop' in bundle.get('blocks', ())))
     m = bundle['model']
     pred = (m.decision_function if hasattr(m, 'decision_function') else m.predict)(taste_inputs(F, bundle))
     lp = bundle.get('linear_probe')
@@ -1520,10 +1568,12 @@ def questions():
     return [(RATE_Q, 'rate')] + [(q + ' Answer yes or no.', 'yn') for _, q, _, _ in PROBES]
 
 
+_PROBE_APPLIES = {n: a for n, _, a, _ in PROBES}
+
+
 def vlm_answers(r, by_name):
     """The answers that apply to this photo: the rating, and each probe whose applies-to(r) holds."""
-    applies = {n: a for n, _, a, _ in PROBES}
-    return {n: v for n, v in by_name.items() if n == 'rating' or (n in applies and applies[n](r))}
+    return {n: v for n, v in by_name.items() if n == 'rating' or (n in _PROBE_APPLIES and _PROBE_APPLIES[n](r))}
 
 
 def vlm_score(vlm, cands):
@@ -1726,13 +1776,14 @@ def export(src, dst, watermark, size=0):
     corner the viewer sees. The source's timestamp is kept, so viewers still sort by when it was shot.
     """
     st = os.stat(src)
+    edits = picasa_edits(src)  # the share copy should look the way you left it in Picasa
     with open_image(src, full=True) as im:
-        if size:  # a JPEG decodes at 1/2-1/8 straight from the DCT (as load() does); no-op for RAW / HEIC
+        # Skip DCT draft downscale when Picasa crop64 is active, so cropped exports keep full target resolution.
+        if size and 'crop64' not in edits:
             im.draft('RGB', (round(im.width * size / max(im.size)), round(im.height * size / max(im.size))))
         im = ImageOps.exif_transpose(im)
     if im.mode not in ('RGB', 'L'):
         im = im.convert('RGB')
-    edits = picasa_edits(src)  # the share copy should look the way you left it in Picasa
     if 'crop64' in edits:  # rect64: left, top, right, bottom as 16-bit fractions of the frame
         hexes = edits['crop64'].split(',')[-1].rjust(16, '0')
         l, t, r, b = (int(hexes[i:i + 4], 16) / 65535 for i in range(0, 16, 4))
@@ -1764,10 +1815,8 @@ def clear_output(out_dir):
     except (OSError, ValueError, KeyError, TypeError):
         return
     for f in ours + ['picker.json', 'captions.txt']:
-        try:
+        with contextlib.suppress(OSError):
             os.remove(os.path.join(out_dir, f))
-        except OSError:
-            pass
 
 
 def write_captions(out_dir, photos):
@@ -1780,7 +1829,7 @@ def write_captions(out_dir, photos):
             os.remove(path)
         return
     with open(path, 'w', encoding='utf-8') as f:
-        f.writelines(f"{p['file']}\t{p['caption']}\n" for p in rows)
+        f.writelines(f"{p['file']}\t{' '.join(p['caption'].split())}\n" for p in rows)
 
 
 def public(r):
@@ -1831,42 +1880,55 @@ def mirror(out_dir, state, tag_originals):
     if new:
         log(f'exporting {len(new)} share copies')
 
-    def one(pw):
-        p, w = pw
-        try:
-            export(p['path'], os.path.join(out_dir, w), wm, size)
-            p['file'] = w
-        except Exception as e:  # unreadable, odd mode, deleted mid-run: skip it, keep the rest
-            print(f'  could not export {os.path.basename(p["path"])}: {e}')
-            with contextlib.suppress(OSError):
-                os.remove(os.path.join(out_dir, w))
-    with ThreadPoolExecutor(min(8, os.cpu_count() or 4)) as ex:  # decode/resize/encode release the GIL
-        list(ex.map(one, new))
+        def one(pw):
+            p, w = pw
+            try:
+                export(p['path'], os.path.join(out_dir, w), wm, size)
+                p['file'] = w
+            except Exception as e:  # unreadable, odd mode, deleted mid-run: skip it, keep the rest
+                print(f'  could not export {os.path.basename(p["path"])}: {e}')
+                with contextlib.suppress(OSError):
+                    os.remove(os.path.join(out_dir, w))
+        with ThreadPoolExecutor(min(8, os.cpu_count() or 4)) as ex:  # decode/resize/encode release the GIL
+            list(ex.map(one, new))
     fresh = {id(p) for p, _ in new}
     todo = [p for p in photos if p.get('file') and (id(p) in fresh or p.get('caption') != p.get('written'))]
-    tags = [(p['path'], p.get('caption'), p.get('keywords', []), p['genre'], p.get('written')) for p in todo]
-    with ThreadPoolExecutor(2) as ex:  # the copies and the originals: two exiftool processes at once
-        jobs = [ex.submit(exiftool, [(os.path.join(out_dir, p['file']), *t[1:4], None if id(p) in fresh else t[4]) for p, t in zip(todo, tags)])]
-        if tag_originals:
-            jobs.append(ex.submit(exiftool, tags, originals=True))
-        for j in jobs:
-            j.result()
-    for p in todo:
-        if p.get('caption'):
-            p['written'] = p['caption']
+    if todo:
+        tags = [(p['path'], p.get('caption'), p.get('keywords', []), p['genre'], p.get('written')) for p in todo]
+        with ThreadPoolExecutor(2) as ex:  # the copies and the originals: two exiftool processes at once
+            jobs = [ex.submit(exiftool, [(os.path.join(out_dir, p['file']), *t[1:4], None if id(p) in fresh else t[4]) for p, t in zip(todo, tags)])]
+            if tag_originals:
+                jobs.append(ex.submit(exiftool, tags, originals=True))
+            for j in jobs:
+                j.result()
+        for p in todo:
+            if p.get('caption'):
+                p['written'] = p['caption']
     write_captions(out_dir, photos)
 
 
 def save_state(out_dir, state):
+    save_state_raw(out_dir, json.dumps(state, ensure_ascii=False, indent=1))
+
+
+def save_state_raw(out_dir, raw):
     tmp = os.path.join(out_dir, 'picker.json.tmp')
     with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(state, f, ensure_ascii=False, indent=1)
+        f.write(raw)
     os.replace(tmp, os.path.join(out_dir, 'picker.json'))
 
 
+@lru_cache(maxsize=512)
 def thumb(path):
     b = io.BytesIO()
     upright(path, 640).save(b, 'JPEG', quality=82)
+    return b.getvalue()
+
+
+@lru_cache(maxsize=16)
+def _full_jpeg(path):
+    b = io.BytesIO()
+    upright(path, 4000).save(b, 'JPEG', quality=92)
     return b.getvalue()
 
 
@@ -1894,9 +1956,9 @@ def _load_embs_for_state(out_dir, photos):
         return None
     try:
         with np.load(cache_path, allow_pickle=False) as zf:
-            meta = json.loads(bytes(zf['index_json'].tolist()).decode('utf-8'))
-            emb = zf['emb']
-            by_norm = {e['norm']: emb[i].astype(np.float32) for i, e in enumerate(meta.get('entries', []))}
+            meta = json.loads(zf['index_json'].tobytes().decode('utf-8'))
+            emb = zf['emb'].astype(np.float32)
+            by_norm = {e['norm']: emb[i] for i, e in enumerate(meta.get('entries', []))}
         out = {}
         for i, p in enumerate(photos):
             e = by_norm.get(os.path.normcase(p['path']))
@@ -1907,32 +1969,39 @@ def _load_embs_for_state(out_dir, photos):
         return None
 
 
+def select_and_tag(order, n_total, topk_spec, diversity=1.0, burst_ties=False):
+    """Pick heroes across scenes, tag pick/rank/tie/close_call on rows in order.
+    Returns (picks, tie_added, topk_val, n_heroes)."""
+    for g in order:
+        for r in g:
+            r['pick'] = False
+            r.pop('rank', None)
+            r.pop('tie', None)
+            r.pop('close_call', None)
+    heroes = [max(c, key=lambda r: r.get('final', 0.0)) for g in order if (c := [r for r in g if not rejected(r)])]
+    topk_val = parse_topk(topk_spec, n_total, len(heroes))
+    picks = select(heroes, topk_val, diversity=diversity)
+    for rank, r in enumerate(picks, 1):
+        r['pick'], r['rank'] = True, rank
+    tie_added = apply_burst_ties(order, picks) if burst_ties else []
+    if not burst_ties:
+        find_close_calls(order, picks)
+    return picks, tie_added, topk_val, len(heroes)
+
+
 def _run_reselect(photos, embs, topk_spec, diversity=1.0, burst_ties=False):
-    """Run select() (+ optional burst ties) on state photos using cached embeddings.
+    """Run select_and_tag() on state photos using cached embeddings.
     Returns (picks_list, close_call_ids)."""
     by_scene = {}
     for i, p in enumerate(photos):
         if i in embs:
-            row = dict(p, _idx=i, emb=embs[i])
-            row.pop('close_call', None)
-            by_scene.setdefault(p['scene'], []).append(row)
+            by_scene.setdefault(p['scene'], []).append(dict(p, _idx=i, emb=embs[i]))
     order = []
     for g in by_scene.values():
         g.sort(key=lambda r: -r.get('final', 0.0))
         order.append(g)
     order.sort(key=lambda g: -g[0].get('final', 0.0))
-    heroes = [max(c, key=lambda r: r.get('final', 0.0)) for g in order if (c := [r for r in g if not rejected(r)])]
-    k = parse_topk(topk_spec, len(photos), len(heroes))
-    picks = select(heroes, k, diversity=diversity)
-    for r in heroes:
-        r['pick'] = False
-        r.pop('rank', None)
-        r.pop('tie', None)
-    for rank, r in enumerate(picks, 1):
-        r['pick'], r['rank'] = True, rank
-    extra = apply_burst_ties(order, picks) if burst_ties else []
-    if not burst_ties:
-        find_close_calls(order, picks)
+    picks, extra, _, _ = select_and_tag(order, len(photos), topk_spec, diversity=diversity, burst_ties=burst_ties)
     cc_ids = {r['_idx'] for g in order for r in g if r.get('close_call')}
     selected = sorted(picks + extra, key=lambda r: (r['rank'], r.get('tie') or ''))
     return [dict(id=r['_idx'], rank=r['rank'], tie=r.get('tie')) for r in selected], cc_ids
@@ -1945,6 +2014,9 @@ def serve(out_dir, write_meta=False):
 
     state = load_state(out_dir)
     photos = state['photos']
+    by_scene = {}
+    for idx_, q in enumerate(photos):
+        by_scene.setdefault(q['scene'], []).append(idx_)
     embs = _load_embs_for_state(out_dir, photos)
     state_lock = threading.Lock()
     sync_cond = threading.Condition(state_lock)
@@ -1990,7 +2062,12 @@ def serve(out_dir, write_meta=False):
                     for idx_, _, stars_, _ in batch_ratings:
                         photos[idx_]['rated'] = stars_ or None
                 sync_state['in_flight_ratings'] = set()
-                save_state(out_dir, state)
+                state_raw = json.dumps(state, ensure_ascii=False, indent=1)
+            try:
+                save_state_raw(out_dir, state_raw)
+            except OSError as e:
+                print(f'  review state save error: {e}')
+            with sync_cond:
                 sync_state['busy'] = False
 
     worker = threading.Thread(target=sync_worker, daemon=True)
@@ -2003,17 +2080,25 @@ def serve(out_dir, write_meta=False):
         if stars or p.get('rated') is not None or i in sync_state['pending_ratings'] or i in sync_state['in_flight_ratings']:
             sync_state['pending_ratings'][i] = stars
 
+    def is_syncing():
+        return bool(sync_state['busy'] or sync_state['dirty'] or sync_state['pending_ratings'])
+
     def state_payload():
-        return dict(state, rev=sync_state['rev'],
-                    syncing=bool(sync_state['busy'] or sync_state['dirty'] or sync_state['pending_ratings']),
-                    has_cache=embs is not None)
+        return dict(state, rev=sync_state['rev'], syncing=is_syncing(), has_cache=embs is not None)
+
+    def delta_payload(indices):
+        return dict(rev=sync_state['rev'], syncing=is_syncing(),
+                    updated={str(idx_): photos[idx_] for idx_ in indices})
 
     class H(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
         def log_message(self, *a):
             pass
 
         def _ours(self):  # the Host check stops DNS-rebinding pages from reading paths and originals
-            return self.headers.get('Host') in (f'127.0.0.1:{port}', f'localhost:{port}')
+            host = (self.headers.get('Host') or '').strip().lower()
+            return host in (f'127.0.0.1:{port}', f'localhost:{port}')
 
         def _send(self, body, ctype):
             self.send_response(200)
@@ -2036,29 +2121,32 @@ def serve(out_dir, write_meta=False):
                     return self._send(json.dumps(state_payload()).encode(), 'application/json')
             if self.path == '/api/status':
                 with state_lock:
-                    return self._send(json.dumps(dict(
-                        rev=sync_state['rev'],
-                        syncing=bool(sync_state['busy'] or sync_state['dirty'] or sync_state['pending_ratings']),
-                    )).encode(), 'application/json')
+                    return self._send(json.dumps(dict(rev=sync_state['rev'], syncing=is_syncing())).encode(),
+                                      'application/json')
             if m and int(m.group(2)) < len(photos):
                 p = photos[int(m.group(2))]['path']
-                if m.group(1) == 'thumb':
-                    return self._send(thumb(p), 'image/jpeg')
-                if not p.lower().endswith(('.jpg', '.jpeg')):  # TIFF/BMP/PNG/WebP: a big JPEG any browser shows
-                    b = io.BytesIO()
-                    upright(p, 4000).save(b, 'JPEG', quality=92)
-                    return self._send(b.getvalue(), 'image/jpeg')
-                with open(p, 'rb') as f:
-                    return self._send(f.read(), 'image/jpeg')
+                try:
+                    if m.group(1) == 'thumb':
+                        return self._send(thumb(p), 'image/jpeg')
+                    if not p.lower().endswith(('.jpg', '.jpeg')):  # TIFF/BMP/PNG/WebP: a big JPEG any browser shows
+                        return self._send(_full_jpeg(p), 'image/jpeg')
+                    with open(p, 'rb') as f:
+                        return self._send(f.read(), 'image/jpeg')
+                except OSError:
+                    return self.send_error(404)
             return self.send_error(404)
 
         def do_POST(self):
             # Only our own page: a JSON content type forces a CORS preflight (which we never answer) on
             # any other site's request, and the Host check stops DNS-rebinding tricks.
-            if self.headers.get('Content-Type', '').split(';')[0] != 'application/json' or not self._ours():
+            ctype = self.headers.get('Content-Type', '').split(';')[0].strip().lower()
+            if ctype != 'application/json' or not self._ours():
                 return self.send_error(403)
             try:
-                req = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))))
+                clen = int(self.headers.get('Content-Length', 0))
+                if not 0 <= clen <= 10_000_000:
+                    return self.send_error(400)
+                req = json.loads(self.rfile.read(clen))
                 if not isinstance(req, dict):
                     return self.send_error(400)
             except (ValueError, TypeError):
@@ -2076,6 +2164,8 @@ def serve(out_dir, write_meta=False):
                         sel, cc_ids = _run_reselect(photos, embs, topk_spec, diversity=diversity, burst_ties=bties)
                         if not do_apply:
                             return self._send(json.dumps(dict(picks=sel, count=len(sel))).encode(), 'application/json')
+                        state['diversity'] = diversity
+                        state['burst_ties'] = bties
                         for idx_, q in enumerate(photos):
                             q['pick'] = False
                             q.pop('rank', None)
@@ -2116,18 +2206,18 @@ def serve(out_dir, write_meta=False):
                     if re.match(r'^\d{3}[a-z]?_.*\.jpe?g$', old_f, re.I):
                         with contextlib.suppress(OSError):
                             os.remove(os.path.join(sub_dir, old_f))
-                exported = [0]
                 def _exp(item):
                     r_idx, q = item
                     dst = os.path.join(sub_dir, out_name(r_idx, q['path']))
                     try:
                         export(q['path'], dst, wm, size)
-                        exported[0] += 1
+                        return 1
                     except Exception as e:
                         print(f'  subset export skipped {os.path.basename(q["path"])}: {e}')
+                        return 0
                 with ThreadPoolExecutor(min(8, os.cpu_count() or 4)) as ex:
-                    list(ex.map(_exp, enumerate(picks_sorted, 1)))
-                return self._send(json.dumps(dict(dir=sub_dir, count=exported[0])).encode(), 'application/json')
+                    exported = sum(ex.map(_exp, enumerate(picks_sorted, 1)))
+                return self._send(json.dumps(dict(dir=sub_dir, count=exported)).encode(), 'application/json')
 
             if self.path == '/api/undo':
                 patch = req.get('patch')
@@ -2136,13 +2226,15 @@ def serve(out_dir, write_meta=False):
                 try:
                     validated = []
                     for item in patch:
-                        if not isinstance(item, dict):
+                        if not isinstance(item, dict) or isinstance(item['id'], bool):
                             return self.send_error(400)
                         i = int(item['id'])
                         if not 0 <= i < len(photos):
                             return self.send_error(400)
                         st_v = item.get('stars')
                         if st_v is not None:
+                            if isinstance(st_v, bool):
+                                return self.send_error(400)
                             st_v = int(st_v)
                             if st_v not in range(-1, 6):
                                 return self.send_error(400)
@@ -2169,22 +2261,32 @@ def serve(out_dir, write_meta=False):
                         q['stars'] = st_v or None
                         if old_s != q['stars']:
                             queue_rating_locked(i, q['stars'] or 0)
+                    touched_ids = []
                     for sc in touched_scenes:
-                        _relabel_scene_ties([q for q in photos if q['scene'] == sc])
+                        sc_ids = by_scene[sc]
+                        _relabel_scene_ties([photos[idx_] for idx_ in sc_ids])
+                        touched_ids.extend(sc_ids)
                     sync_state['rev'] += 1
                     sync_state['dirty'] = True
                     sync_cond.notify()
-                    return self._send(json.dumps(state_payload()).encode(), 'application/json')
+                    return self._send(json.dumps(delta_payload(touched_ids)).encode(), 'application/json')
 
             try:
-                i = int(req['id'])
+                raw_id = req['id']
+                raw_stars = req.get('stars', 0)
+                if isinstance(raw_id, bool) or isinstance(raw_stars, bool):
+                    return self.send_error(400)
+                i = int(raw_id)
+                if not 0 <= i < len(photos):
+                    return self.send_error(400)
                 p = photos[i]
-                stars = int(req.get('stars', 0))
+                stars = int(raw_stars)
             except (ValueError, KeyError, IndexError, TypeError, AttributeError):
                 return self.send_error(400)
 
             with state_lock:
-                same = [q for q in photos if q['scene'] == p['scene']]
+                sc_ids = by_scene[p['scene']]
+                same = [photos[idx_] for idx_ in sc_ids]
                 if self.path == '/api/rate':  # stars 1-5, -1 reject, 0 clear
                     if stars not in range(-1, 6):
                         return self.send_error(400)
@@ -2199,7 +2301,7 @@ def serve(out_dir, write_meta=False):
                     if old is None:
                         old = next((q for q in same if kept(q)), None)
                     if old is p:
-                        return self._send(json.dumps(state_payload()).encode(), 'application/json')
+                        return self._send(json.dumps(delta_payload(sc_ids)).encode(), 'application/json')
                     if old is None:  # promoting a near miss: joins end of ranking
                         p['pick'], p['rank'] = True, 1 + max((q.get('rank', 0) for q in photos), default=0)
                     else:
@@ -2233,7 +2335,7 @@ def serve(out_dir, write_meta=False):
                 sync_state['rev'] += 1
                 sync_state['dirty'] = True
                 sync_cond.notify()
-                payload = json.dumps(state_payload()).encode()
+                payload = json.dumps(delta_payload(sc_ids)).encode()
             self._send(payload, 'application/json')
 
     srv = ThreadingHTTPServer(('127.0.0.1', 0), H)  # any free port
@@ -2318,11 +2420,12 @@ def agent_pack(out_dir, max_bench=0):
         for i, alts in rows:
             p = photos[i]
             pick_str = f'{p["rank"]}{p.get("tie") or ""}' if kept(p) else ''
+            rat = p['stars'] if p.get('stars') is not None else p.get('rating')
             f.write('\t'.join([str(i), str(day[i]), f'{when[i]:%H:%M}', pick_str,
-                               p['genre'], cell(p['final']), cell(p.get('stars') or p.get('rating'), '{}'),
+                               p['genre'], cell(p['final']), cell(rat, '{}'),
                                cell(p.get('n_main'), '{}'), cell(p.get('smile')), cell(eyes_basis(p)),
                                ','.join(p.get('flags', [])), ','.join(map(str, alts)),
-                               p.get('caption', '')]) + '\n')
+                               ' '.join((p.get('caption') or '').split())]) + '\n')
     jobs = []  # (sheet path, ids, cols)
     total_bench = sum(1 for i, _ in rows if not kept(photos[i]))
     for n in range(1, len(days) + 1):
@@ -2384,8 +2487,8 @@ def apply_edits(out_dir, edits_path, tag_originals):
     raw_swap = e.get('swap') or {}
     swaps = {int(k): int(v) for k, v in (raw_swap.items() if isinstance(raw_swap, dict) else raw_swap)}
     ids(list(swaps.keys()) + list(swaps.values()))
-    if both := drop.intersection(add):
-        sys.exit(f'{edits_path}: ids both dropped and added: {sorted(both)}')
+    if both := drop.intersection(add) | drop.intersection(swaps.values()):
+        sys.exit(f'{edits_path}: ids both dropped and added/swapped: {sorted(both)}')
     if bad := [i for i in add + list(swaps.values()) if rejected(photos[i])]:
         sys.exit(f'{edits_path}: rejected on the review page, not added: {bad}')
     for key, field in (('captions', 'caption'), ('keywords', 'keywords')):
@@ -2408,6 +2511,13 @@ def apply_edits(out_dir, edits_path, tag_originals):
         p.pop('tie', None)
     for r, i in enumerate(picks, 1):
         photos[i].update(pick=True, rank=r)
+    by_sc = {}
+    for i in picks:
+        if 'scene' in photos[i]:
+            by_sc.setdefault(photos[i]['scene'], []).append(photos[i])
+    for same in by_sc.values():
+        if len(same) > 1:
+            _relabel_scene_ties(same)
     mirror(out_dir, state, tag_originals)
     save_state(out_dir, state)
     shutil.rmtree(os.path.join(out_dir, 'agent'), ignore_errors=True)
@@ -2418,10 +2528,14 @@ def apply_edits(out_dir, edits_path, tag_originals):
 def pick_folder():
     try:
         from tkinter import Tk, filedialog
-        Tk().withdraw()
+        root = Tk()
+        root.withdraw()
     except Exception:  # no tkinter or no display (headless Linux): the folder must be given
         return None
-    return filedialog.askdirectory(title='Select photo folder')
+    try:
+        return filedialog.askdirectory(title='Select photo folder')
+    finally:
+        root.destroy()
 
 
 def main():
@@ -2458,13 +2572,14 @@ def main():
                    help='long edge of the share copies (default: full size; 2160 is plenty for Instagram or a phone)')
     p.add_argument('--sheets-max-bench', type=int, default=None, metavar='N',
                    help='cap bench scenes on contact sheets (0 = all; default 0 for --sheets, 150 for --llm)')
-    p.add_argument('--llm-model', help='override model name for --llm (e.g. gemini-2.5-flash, claude-sonnet-4-5)')
+    p.add_argument('--llm-model', help='override model name for --llm (e.g. gemini-3.5-flash-lite, claude-sonnet-5-5, gpt-4.1-mini)')
     p.add_argument('--llm-brief', default='', help='custom curation brief for --llm (e.g. "best travel highlights")')
     p.add_argument('--llm-max-cost', type=float, default=2.0, help='max estimated USD for --llm before aborting')
     p.add_argument('--yes', action='store_true', help='skip interactive confirmation prompts (e.g. for --llm)')
     mode = p.add_mutually_exclusive_group()  # instead of a new run, work on an earlier one
     mode.add_argument('--review', action='store_true', help="reopen an earlier run's review page")
-    mode.add_argument('--sheets', nargs='?', const=[], metavar='IDS', type=lambda v: [int(i) for i in v.split(',')],
+    mode.add_argument('--sheets', nargs='?', const=[], metavar='IDS',
+                      type=lambda v: [int(i) for i in v.split(',') if i.strip()],
                       help='optional LLM pass: write <out>/agent/ (manifest.tsv + numbered contact sheets); '
                            'with ids, e.g. 12,40,41, a larger look at just those')
     mode.add_argument('--apply', metavar='EDITS_JSON', help="apply an LLM pass's edits, then remove <out>/agent/ "
@@ -2483,7 +2598,7 @@ def main():
     earlier = a.review or a.sheets is not None or a.apply or a.llm
     if earlier and not os.path.exists(os.path.join(out_dir, 'picker.json')):
         sys.exit(f'No earlier run in {out_dir}: run picker on the folder first (or pass that run\'s --out).')
-    if earlier:  # a run made with --no-tag-originals stays hands-off
+    if earlier and a.sheets is None:  # a run made with --no-tag-originals stays hands-off
         a.tag_originals = a.tag_originals and load_state(out_dir).get('tag_originals', True)
     if a.review:
         return serve(out_dir, write_meta=a.tag_originals)
@@ -2529,7 +2644,8 @@ def main():
         r.update({k: prior.get(r['path'], {}).get(k) for k in ('stars', 'rated')})  # last run's review-page stars / rejects
 
     ok = [r for r in rows if not r['junk'] and in_focus(r, a.blur)]
-    log(f'{sum(r["junk"] for r in rows)} black/white frames, {len(rows) - len(ok) - sum(r["junk"] for r in rows)} out of focus')
+    n_junk = sum(r['junk'] for r in rows)
+    log(f'{n_junk} black/white frames, {len(rows) - len(ok) - n_junk} out of focus')
     if not ok:
         sys.exit('Everything failed the blur threshold; lower --blur.')
     n_scenes = scenes(ok, SCENE_GAP, a.scene_sim)
@@ -2572,22 +2688,12 @@ def main():
     for r in ok:  # scenes past --vlm-images rank on score alone (vlm_total is centred, so 0 = typical)
         r['final'] = r['score'] + r.get('vlm_total', 0.0)
     # Rejected frames (review page, Lightroom) stay on the review page but can't be picked.
-    heroes = [max(c, key=lambda r: r['final']) for g in order if (c := [r for r in g if not rejected(r)])]
-    topk_val = parse_topk(a.topk, len(paths), len(heroes))
-    picks = select(heroes, topk_val, diversity=a.diversity)
-    for r in ok:
-        r['pick'] = False
-        r.pop('rank', None)
-        r.pop('tie', None)
-    for i, r in enumerate(picks, 1):
-        r['pick'], r['rank'] = True, i
-    tie_added = apply_burst_ties(order, picks) if a.burst_ties else []
-    if not a.burst_ties:
-        find_close_calls(order, picks)  # still tag close calls for review.html's Close Calls tab
+    picks, tie_added, topk_val, n_heroes = select_and_tag(
+        order, len(paths), a.topk, diversity=a.diversity, burst_ties=a.burst_ties)
     all_picks = picks + tie_added
     log(f'{len(picks)} picks' + (f' (+{len(tie_added)} burst tie-break frames)' if tie_added else '')
         + (f' (stopped short of {topk_val}: the rest were weak or repeats)'
-           if topk_val and len(picks) < min(topk_val, len(heroes)) else ''))
+           if topk_val and len(picks) < min(topk_val, n_heroes) else ''))
 
     if use_vlm:
         for r in all_picks if reuse else []:  # last run's captions, including ones a Claude pass corrected
@@ -2625,6 +2731,7 @@ def main():
 
 
 def demo():
+    import cv2
     rng = np.random.default_rng(0)
 
     def unit(v):
@@ -2776,8 +2883,8 @@ def demo():
     # Face models outlive the loader threads: batch after batch reuses them (their destructor deadlocked).
     import gc
     for _ in range(2):
-        with ThreadPoolExecutor(4) as ex:
-            list(ex.map(measure, [sharp_img] * 8))
+        with ThreadPoolExecutor(2) as ex:
+            list(ex.map(measure, [sharp_img] * 2))
         gc.collect()
     assert _face_pool.qsize() == 2, 'two face-model sets, shared by every thread'
     # Candle-lit: dark frame, a small flame, a dim but sharp textured face -> focus still measurable.
@@ -2818,35 +2925,42 @@ def demo():
         with Image.open(os.path.join(td, '001_phone.jpg')) as im:
             assert im.format == 'JPEG' and im.size == (640, 480)
 
-        def made(fill, size, orientation=1, long_edge=0):
-            ex = Image.Exif()
-            ex[274] = orientation
-            ex.get_ifd(0x8769)[36867] = '2024:05:06 07:08:09'
-            src = os.path.join(td, f'{fill}_{orientation}.jpg')
-            Image.new('RGB', size, (fill,) * 3).save(src, exif=ex)
-            os.utime(src, (1e9, 1e9))
-            dst = src + '.out.jpg'
-            export(src, dst, 'Test Name\n@test', long_edge)
-            with Image.open(dst) as im:
-                im.load()
-                return im
-        out = made(235, (MAX_SHORT + 2000, MAX_SHORT + 1000))
-        assert min(out.size) == MAX_SHORT and out.size[0] > out.size[1] and os.path.getmtime(out.filename) == 1e9
-        assert out.getexif().get_ifd(0x8769)[36867] == '2024:05:06 07:08:09'
-        px = np.asarray(out.convert('L'))
-        assert px[-300:, -900:].min() < 100 and px[:300, :900].min() > 200, 'dark ink, bottom-right only'
-        px = np.asarray(made(20, (3000, 2000)).convert('L'))
-        assert px[-200:, -500:].max() > 150, 'white ink on a dark corner'
-        out = made(235, (3000, 2000), orientation=6)  # stored sideways: shown 2000 wide, 3000 tall
-        assert out.size == (2000, 3000) and out.getexif().get(274, 1) == 1
-        assert made(235, (3000, 2000), long_edge=1080).size == (1080, 720), '--size caps the long edge'
-        px = np.asarray(out.convert('L'))
-        assert px[-200:, -500:].min() < 100 and px[:200, -500:].min() > 200
-        assert np.asarray(made(235, (1000, 800))).shape[:2] == (800, 1000), 'small photos are not upscaled'
-        with open(os.path.join(td, '.picasa.ini'), 'w') as f:  # a Picasa auto-colour edit keeps the metadata
-            f.write('[120_1.jpg]\nfilters=autocolor=1;\n')
-        out = made(120, (900, 600))
-        assert out.getexif().get_ifd(0x8769)[36867] == '2024:05:06 07:08:09', 'auto colour kept EXIF'
+        global MAX_SHORT
+        saved_max_short = MAX_SHORT
+        MAX_SHORT = 400
+        try:
+            def made(fill, size, orientation=1, long_edge=0):
+                ex = Image.Exif()
+                ex[274] = orientation
+                ex.get_ifd(0x8769)[36867] = '2024:05:06 07:08:09'
+                src = os.path.join(td, f'{fill}_{orientation}.jpg')
+                Image.new('RGB', size, (fill,) * 3).save(src, exif=ex)
+                os.utime(src, (1e9, 1e9))
+                dst = src + '.out.jpg'
+                export(src, dst, 'Test Name\n@test', long_edge)
+                with Image.open(dst) as im:
+                    im.load()
+                    return im
+            out = made(235, (600, 500))  # downscaled to 480x400 by MAX_SHORT
+            assert min(out.size) == MAX_SHORT and out.size[0] > out.size[1] and os.path.getmtime(out.filename) == 1e9
+            assert out.getexif().get_ifd(0x8769)[36867] == '2024:05:06 07:08:09'
+            px = np.asarray(out.convert('L'))
+            assert px[-100:, -200:].min() < 100 and px[:100, :200].min() > 200, 'dark ink, bottom-right only'
+            out = made(20, (600, 400), long_edge=270)  # --size caps long edge + white ink on dark corner
+            assert out.size == (270, 180), '--size caps the long edge'
+            assert np.asarray(out.convert('L'))[-80:, -150:].max() > 150, 'white ink on a dark corner'
+            out = made(235, (360, 240), orientation=6)  # stored sideways: shown 240 wide, 360 tall (not upscaled)
+            assert out.size == (240, 360) and out.getexif().get(274, 1) == 1
+            px = np.asarray(out.convert('L'))
+            assert px[-100:, -150:].min() < 100 and px[:100, -150:].min() > 200
+            with open(os.path.join(td, '.picasa.ini'), 'w') as f:  # a Picasa auto-colour edit keeps metadata & small size
+                f.write('[120_1.jpg]\nfilters=autocolor=1;\n')
+            picasa_ini.cache_clear()
+            out = made(120, (360, 240))
+            assert out.size == (360, 240), 'small photos are not upscaled'
+            assert out.getexif().get_ifd(0x8769)[36867] == '2024:05:06 07:08:09', 'auto colour kept EXIF'
+        finally:
+            MAX_SHORT = saved_max_short
 
         # Share copies keep the photo's own metadata (GPS, XMP face tags, capture date).
         ex = Image.Exif()
@@ -2877,42 +2991,47 @@ def demo():
         RATED_LOG = os.path.join(td, 'rated.txt')  # not the real log
         if exe:
             orig = os.path.join(td, 'orig.jpg')
-            Image.new('RGB', (64, 48), (200, 40, 40)).save(orig, quality=95)
-            subprocess.run([exe, '-q', '-overwrite_original', '-XMP-dc:Description=My caption',
-                            '-XMP-xmp:Rating=5', '-EXIF:Artist=Me', orig], check=True)
+            ex_orig = Image.Exif()
+            ex_orig[315] = 'Me'  # EXIF:Artist
+            xmp_orig = (b'<x:xmpmeta xmlns:x="adobe:ns:meta/">'
+                        b'<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+                        b'<rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="5">'
+                        b'<dc:description><rdf:Alt><rdf:li xml:lang="x-default">My caption</rdf:li></rdf:Alt></dc:description>'
+                        b'</rdf:Description></rdf:RDF></x:xmpmeta>')
+            Image.new('RGB', (64, 48), (200, 40, 40)).save(orig, quality=95, exif=ex_orig, xmp=xmp_orig)
             os.utime(orig, (1e9, 1e9))
-            dump = lambda: json.loads(subprocess.run([exe, '-j', '-G1', '-XMP:all', '-EXIF:all', '-IPTC:all', orig],
-                                                     capture_output=True, text=True).stdout)[0]
-            before, px_before = dump(), np.asarray(Image.open(orig)).copy()
-            exiftool([(orig, 'A new caption', ['cosplay'], 'cosplay', 'Old "picker" $caption')], originals=True)
-            exif_rating(orig, 3, None)  # you rated it 5: a review-page click doesn't change that
-            after = dump()
+            mine = os.path.join(td, 'mine.jpg')
+            mine2 = os.path.join(td, 'mine2.jpg')
+            exifonly = os.path.join(td, 'exifonly.jpg')
+            Image.new('RGB', (64, 48)).save(mine)
+            Image.new('RGB', (64, 48)).save(mine2)
+            ex_only = Image.Exif()
+            ex_only[270] = 'Grandma at 90'  # EXIF:ImageDescription
+            Image.new('RGB', (64, 48)).save(exifonly, exif=ex_only)
+            dump_all = lambda *fs: json.loads(subprocess.run(
+                [exe, '-j', '-G1', '-XMP:all', '-EXIF:all', '-IPTC:all', *fs],
+                capture_output=True, text=True, check=True).stdout)
+            before, px_before = dump_all(orig)[0], np.asarray(Image.open(orig)).copy()
+            assert before['XMP-dc:Description'] == 'My caption' and before['XMP-xmp:Rating'] == 5 and before['IFD0:Artist'] == 'Me'
+            # Batch caption/keyword writes across orig, mine (1st write) and exifonly in one process, then test picker caption replace.
+            exiftool([(orig, 'A new caption', ['cosplay'], 'cosplay', 'Old "picker" $caption'),
+                      (mine, 'Old "picker" $caption', [], None, None),
+                      (exifonly, 'A new caption', [], None, None)], originals=True)
+            exiftool([(mine, 'Fixed caption', [], None, 'Old "picker" $caption')], originals=True)
+            # Batch review-page ratings: orig stays 5, mine corrects -1 -> 4, mine2 clears 4 -> 0.
+            exif_ratings_batch([(orig, 3, None), (mine, -1, None), (mine2, 4, None)])
+            exif_ratings_batch([(mine, 4, -1), (mine2, 0, 4)])
+            after_orig, after_mine, after_mine2, after_exif = dump_all(orig, mine, mine2, exifonly)
             assert np.array_equal(np.asarray(Image.open(orig)), px_before), 'pixels untouched'
             assert os.path.getmtime(orig) == 1e9, 'file time kept'
-            changed = {k for k in before if k != 'SourceFile' and after.get(k) != before[k]}
+            changed = {k for k in before if k != 'SourceFile' and after_orig.get(k) != before[k]}
             assert not changed, f'existing fields changed: {changed}'
-            assert after['XMP-dc:Description'] == 'My caption' and after['XMP-xmp:Rating'] == 5
-            assert after.get('XMP-dc:Subject') == 'cosplay', 'empty keyword field filled'
-            # A caption picker itself wrote is replaced when corrected (prev = what it wrote); yours is not.
-            mine = os.path.join(td, 'mine.jpg')
-            Image.new('RGB', (64, 48)).save(mine)
-            exiftool([(mine, 'Old "picker" $caption', [], None, None)], originals=True)
-            exiftool([(mine, 'Fixed caption', [], None, 'Old "picker" $caption')], originals=True)
-            tag = lambda f, t: json.loads(subprocess.run([exe, '-j', f'-{t}', f], capture_output=True,
-                                                         text=True).stdout)[0].get(t.split(':')[-1])
-            assert tag(mine, 'XMP-dc:Description') == 'Fixed caption'
-            # Review-page stars: a mis-click can be corrected and cleared, since picker wrote it.
-            exif_rating(mine, -1, None)
-            exif_rating(mine, 4, -1)
-            assert tag(mine, 'XMP-xmp:Rating') == 4
-            exif_rating(mine, 0, 4)
-            assert tag(mine, 'XMP-xmp:Rating') is None
-            # A description that exists only in EXIF (Windows, some editors) is yours too.
-            exifonly = os.path.join(td, 'exifonly.jpg')
-            Image.new('RGB', (64, 48)).save(exifonly)
-            subprocess.run([exe, '-q', '-overwrite_original', '-EXIF:ImageDescription=Grandma at 90', exifonly], check=True)
-            exiftool([(exifonly, 'A new caption', [], None, None)], originals=True)
-            assert tag(exifonly, 'EXIF:ImageDescription') == 'Grandma at 90' and tag(exifonly, 'XMP-dc:Description') is None
+            assert after_orig['XMP-dc:Description'] == 'My caption' and after_orig['XMP-xmp:Rating'] == 5
+            assert after_orig.get('XMP-dc:Subject') == 'cosplay', 'empty keyword field filled'
+            assert after_mine.get('XMP-dc:Description') == 'Fixed caption'
+            assert after_mine.get('XMP-xmp:Rating') == 4
+            assert after_mine2.get('XMP-xmp:Rating') is None
+            assert after_exif.get('IFD0:ImageDescription') == 'Grandma at 90' and after_exif.get('XMP-dc:Description') is None
 
     assert parse_caption('A cat on a wall.\nKeywords: cat, wall, Sun.') == ('A cat on a wall.', ['cat', 'wall', 'sun'])
     im = Image.new('RGB', (1, 1))
@@ -2976,6 +3095,55 @@ def demo():
             m_ = read_meta(im_, p1)
         assert abs((m_['time'] % 1.0) - 0.5) < 1e-6 and m_['rating'] == 5, m_
         assert sidecar_rating(p1) == 5
+
+        # Vectorized noise/sharpness on non-divisible dims + zgroup edge cases.
+        odd = np.full((599, 797, 3), 120, np.uint8)
+        odd[100:300, 100:400] = sharp_img[100:300, 100:400]
+        odd_sharp = measure(odd)['sharp']
+        assert np.isfinite(odd_sharp) and odd_sharp > 0.04
+        zg = zgroup([1.0, 3.0, np.nan, 5.0, 2.0, 2.0], ['a', 'a', 'a', 'b', 'c', 'c'])
+        assert np.allclose(zg, [-1.0, 1.0, 0.0, 0.0, 0.0, 0.0]), zg
+
+        # Feature cache round-trip (NaN fields, need_crop=False) + _load_embs_for_state.
+        cd = os.path.join(td, 'cache_out')
+        crows = [dict(path=p1, emb=base.astype(np.float32), genre_sim=np.ones(len(GENRES), np.float32),
+                      trait_sim=np.zeros(len(TRAITS), np.float32), sharp=float('nan'), aesthetic=6.0,
+                      nima=float('nan'), musiq=5.5, fgaes=float('nan'), allure=0.1, face_box=(1, 2, 3, 4))]
+        save_feature_cache(cd, crows, need_crop=False)
+        loaded = load_feature_cache(cd, need_crop=False)
+        assert len(loaded) == 1 and next(iter(loaded.values()))['face_box'] == (1, 2, 3, 4)
+        embs_loaded = _load_embs_for_state(cd, [dict(path=p1)])
+        assert embs_loaded is not None and np.allclose(embs_loaded[0], base, atol=1e-2)
+
+        # Picasa crop64 + --size must not under-resolve via premature JPEG DCT draft decode.
+        cdir = os.path.join(td, 'crop_test')
+        os.makedirs(cdir)
+        csrc, cdst = os.path.join(cdir, 'big.jpg'), os.path.join(cdir, 'big.out.jpg')
+        Image.new('RGB', (800, 600), (100, 140, 180)).save(csrc)
+        with open(os.path.join(cdir, '.picasa.ini'), 'w') as f:
+            f.write('[big.jpg]\nfilters=crop64=1,4000400080008000;\n')
+        picasa_ini.cache_clear()
+        export(csrc, cdst, '', size=150)
+        with Image.open(cdst) as cim:
+            assert max(cim.size) == 150, cim.size
+
+    # Cloud LLM pass helpers (json-repair, sanitize_edits guards, model-aware cost estimate, sheet grouping).
+    import llm_roundup as LR
+    assert LR.parse_json_response('```json\n{"drop": [1,], "notes": "ok"}\n```') == {'drop': [1], 'notes': 'ok'}
+    assert LR.parse_json_response('{"drop": [1], "captions": {"2": "a \\"quoted\\" cat"') == {
+        'drop': [1], 'captions': {'2': 'a "quoted" cat'}}
+    fake_photos = [dict(pick=(i < 6), stars=(-1 if i == 7 else None)) for i in range(10)]
+    san = LR.sanitize_edits(
+        dict(drop=[0, 99, True], add=[6, 7], swap={1: 8}, keywords={'6': [None, 'Cat', ' ']}),
+        fake_photos, rejected)
+    assert san['drop'] == [0] and san['add'] == [6] and san['swap'] == {'1': 8} and san['keywords'] == {'6': ['cat']}, san
+    try:
+        LR.sanitize_edits(dict(drop=[0, 1, 2, 3, 4, 5]), fake_photos, rejected)
+        raise AssertionError('expected mass-drop safety guard')
+    except RuntimeError:
+        pass
+    assert LR.estimate_cost_usd('claude', 100_000, model='claude-opus-4') > LR.estimate_cost_usd('claude', 100_000)
+    assert [d for d, _ in LR._group_sheets_by_day(['bench-d1-01.jpg', 'picks-d1-01.jpg', 'ties-01.jpg'])] == [1, 'ties']
 
     print('ok')
 

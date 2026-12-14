@@ -16,6 +16,7 @@ cross-validation holds out whole events and reports the mean within-event AUC of
 import contextlib, hashlib, os, pickle, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from functools import partial
 
 import numpy as np
 from sklearn.metrics import roc_auc_score
@@ -114,28 +115,17 @@ def is_trashed(p):
     return os.path.basename(p).startswith('.trashed-')
 
 
-def sniff_rating(path):
-    """A file's XMP rating (.xmp sidecar first, else embedded first 256 KB), decoding nothing.
-    None when unrated (0 is the camera default)."""
-    found, sc = P._sidecar_rating_raw(path)
-    if found:
-        return sc
-    try:
-        with open(path, 'rb') as f:
-            m = P.RATING_RE.search(f.read(1 << 18))
-    except OSError:
-        return None
-    return int(m.group(1)) or None if m else None
+def _shot_time(p):
+    with contextlib.suppress(Exception):
+        with P.open_image(p) as im:
+            return P.read_meta(im, p)['time']
+    return None
 
 
-def shot_times(paths):
+def shot_times(paths, ex=None):
     """Capture times (DateTimeOriginal, else file time), reading only the EXIF headers."""
-    out = []
-    for p in paths:
-        with contextlib.suppress(Exception):
-            with P.open_image(p) as im:
-                out.append(P.read_meta(im, p)['time'])
-    return np.array(out)
+    vals = ex.map(_shot_time, paths) if ex is not None else map(_shot_time, paths)
+    return np.array([t for t in vals if t is not None])
 
 
 def library_roots(args=()):
@@ -156,15 +146,19 @@ def scan_library(roots):
     (most of its photos within 10 min of that sibling's), not by name: names linked 3 of 10 correctly.
     'Originals' backup folders are skipped (they'd put the same frames in two groups).
     """
-    stars, folders = set(), {}
+    stars, folders, xmp_by_dir = set(), {}, {}
     for root in roots:
-        stars |= P.picasa_stars(root)
         for d, dirs, files in os.walk(root):
             dirs[:] = [x for x in dirs if not x.startswith('.') and x.lower() != 'originals'
                        and not os.path.exists(os.path.join(d, x, 'picker.json'))]
+            for name, sec in P.picasa_ini(d).items():
+                if sec.get('star', '').lower() == 'yes':
+                    stars.add(os.path.normcase(os.path.join(d, name)))
             imgs = sorted(os.path.join(d, f) for f in P.skip_raw_twins(files))
             if imgs and 'screenshot' not in os.path.basename(d).lower():
-                folders[os.path.normcase(d)] = imgs
+                nd = os.path.normcase(d)
+                folders[nd] = imgs
+                xmp_by_dir[nd] = {os.path.normcase(os.path.join(d, f)) for f in files if f.lower().endswith('.xmp')}
     ratings = {}
     try:  # folders where the review page wrote stars: a few ratings among hundreds, which a sample misses
         with open(P.RATED_LOG, encoding='utf-8') as f:
@@ -173,32 +167,34 @@ def scan_library(roots):
         reviewed = set()
     with ThreadPoolExecutor(16) as ex:  # a rated folder is rated throughout: sample, then read it all
         for d, imgs in folders.items():
-            if d in reviewed or any(ex.map(sniff_rating, spread(imgs, 12))):
-                ratings.update((os.path.normcase(p), v) for p, v in zip(imgs, ex.map(sniff_rating, imgs)))  # None: unrated
-    liked = liked_by(stars, ratings)
-    group, sources = {d: d for d in folders}, {}
-    for d, imgs in folders.items():
-        n = sum(map(liked, imgs))
-        if len(imgs) < 5 or n < 0.8 * len(imgs):
-            continue  # not a picks folder
-        t = shot_times(spread(imgs, 60))
-        if not len(t):
-            continue
-        best, src = 0.0, None
-        for sib, simgs in folders.items():
-            if sib == d or os.path.dirname(sib) != os.path.dirname(d) and sib != os.path.dirname(d):
+            sniff = partial(P.quick_rating, fallback=False, xmp_files=xmp_by_dir.get(d))
+            if d in reviewed or any(ex.map(sniff, spread(imgs, 12))):
+                ratings.update((os.path.normcase(p), v) for p, v in zip(imgs, ex.map(sniff, imgs)))  # None: unrated
+        liked = liked_by(stars, ratings)
+        group, sources = {d: d for d in folders}, {}
+        for d, imgs in folders.items():
+            n = sum(map(liked, imgs))
+            if len(imgs) < 5 or n < 0.8 * len(imgs):
+                continue  # not a picks folder
+            t = shot_times(spread(imgs, 60), ex)
+            if not len(t):
                 continue
-            probe = shot_times(spread(simgs, 6))  # cheap range check before reading the whole sibling
-            if not len(probe) or probe.max() < t.min() - 86400 or probe.min() > t.max() + 86400:
-                continue
-            st = np.sort(shot_times(spread(simgs, 400)))
-            near = np.minimum(np.abs(t - st[np.clip(np.searchsorted(st, t), 0, len(st) - 1)]),
-                              np.abs(t - st[np.clip(np.searchsorted(st, t) - 1, 0, len(st) - 1)])) <= 600
-            if near.mean() > best:
-                best, src = near.mean(), sib
-        if best >= 0.5:
-            group[d] = src
-            sources[src] = n
+            best, src = 0.0, None
+            for sib, simgs in folders.items():
+                if sib == d or os.path.dirname(sib) != os.path.dirname(d) and sib != os.path.dirname(d):
+                    continue
+                probe = shot_times(spread(simgs, 6), ex)  # cheap range check before reading the whole sibling
+                if not len(probe) or probe.max() < t.min() - 86400 or probe.min() > t.max() + 86400:
+                    continue
+                st = np.sort(shot_times(spread(simgs, 400), ex))
+                ix = np.searchsorted(st, t)
+                near = np.minimum(np.abs(t - st[np.clip(ix, 0, len(st) - 1)]),
+                                  np.abs(t - st[np.clip(ix - 1, 0, len(st) - 1)])) <= 600
+                if near.mean() > best:
+                    best, src = near.mean(), sib
+            if best >= 0.5:
+                group[d] = src
+                sources[src] = n
     root = lambda d: d if group[d] == d else root(group[d]) if group[group[d]] != d else min(d, group[d])
     group = {d: root(d) for d in group}  # chains and mutual links (both folders mostly picks) -> one group
     return folders, stars, ratings, group, sources, liked
@@ -238,7 +234,10 @@ def library():
     scan = os.path.join(CACHE, 'scan.pkl')  # ~10 min over 120k files: once a day, or after review-page stars
     rated = os.path.getmtime(P.RATED_LOG) if os.path.exists(P.RATED_LOG) else 0
     fresh = os.path.exists(scan) and time.time() - 86400 < os.path.getmtime(scan) and os.path.getmtime(scan) > rated
-    cached = pickle.load(open(scan, 'rb')) if fresh else None
+    cached = None
+    if fresh:
+        with open(scan, 'rb') as f:
+            cached = pickle.load(f)
     if cached and cached[0] == roots:
         folders, stars, ratings, group, sources = cached[1:]
     else:
@@ -326,9 +325,9 @@ def vlm(per_event=160):
 
 # ---------------------------------------------------------------- training
 
-def dataset():
+def dataset(lib=None):
     """Labelled photos, grouped by event: (rows, y, group key). Ratings are today's, not the cache's."""
-    folders, stars, ratings, sources, liked, curated = library()
+    folders, stars, ratings, sources, liked, curated = lib or library()
     rated_dirs = {os.path.dirname(k) for k in ratings}  # folders whose ratings the scan read in full (None: unrated)
     rows, ys, gs = [], [], []
     for g, ds in sorted(curated.items()):
@@ -348,52 +347,93 @@ def dataset():
     return rows, np.array(ys, float), np.array(gs)
 
 
+def _event_slices(y, groups):
+    """Precomputed (idx_array, pos_bool_mask) per event with >= 5 liked and >= 10 others."""
+    ug, inv = np.unique(groups, return_inverse=True)
+    order = np.argsort(inv, kind='stable')
+    starts = np.searchsorted(inv[order], np.arange(len(ug)))
+    ends = np.append(starts[1:], len(order))
+    out = []
+    for s, e in zip(starts, ends):
+        idx = order[s:e]
+        pos = y[idx] >= 3
+        if pos.sum() >= 5 and (~pos).sum() >= 10:
+            out.append((idx, pos))
+    return out
+
+
 def event_metrics(pred, y, groups):
     """Mean within-event AUC (liked vs the rest) over events with >= 5 liked and >= 10 others."""
-    out = []
-    for g in np.unique(groups):
-        m = groups == g
-        pos = y[m] >= 3
-        if pos.sum() >= 5 and (~pos).sum() >= 10:
-            out.append(roc_auc_score(pos, pred[m]))
+    slices = _event_slices(y, groups)
+    out = [roc_auc_score(pos, pred[idx]) for idx, pos in slices]
     return dict(auc=np.mean(out) if out else np.nan, n=len(out))
+
+
+def _burst_pairs(y, rows, groups):
+    """Index arrays (pi, pj) of all same-event (liked, non-liked) pairs within 30 s."""
+    pi_list, pj_list = [], []
+    times = np.array([r['time'] for r in rows], float)
+    ug, inv = np.unique(groups, return_inverse=True)
+    order = np.argsort(inv, kind='stable')
+    starts = np.searchsorted(inv[order], np.arange(len(ug)))
+    ends = np.append(starts[1:], len(order))
+    for s, e in zip(starts, ends):
+        idx = order[s:e]
+        pos = y[idx] >= 3
+        L, U = idx[pos], idx[~pos]
+        if not len(L) or not len(U):
+            continue
+        tl = times[L]
+        U_s = U[np.argsort(times[U])]
+        tu_s = times[U_s]
+        lo = np.searchsorted(tu_s, tl - 30.0, side='left')
+        hi = np.searchsorted(tu_s, tl + 30.0, side='right')
+        for i, a, b in zip(L, lo, hi):
+            if b > a:
+                pi_list.append(np.full(b - a, i, np.intp))
+                pj_list.append(U_s[a:b])
+    if not pi_list:
+        return np.empty(0, np.intp), np.empty(0, np.intp)
+    return np.concatenate(pi_list), np.concatenate(pj_list)
+
+
+def _score_pairs(pred, pi, pj):
+    if not len(pi):
+        return np.nan, 0
+    diff = pred[pi] - pred[pj]
+    return float(np.mean((diff > 0) + 0.5 * (diff == 0))), len(pi)
 
 
 def burst_metric(pred, y, rows, groups):
     """How often a liked photo outscores a frame shot within 30 s of it, in the same event: the
     which-frame-of-the-burst choice."""
-    wins = []
-    for g in np.unique(groups):
-        idx = np.where(groups == g)[0]
-        t = np.array([rows[i]['time'] for i in idx])
-        L, U = idx[y[idx] >= 3], idx[y[idx] < 3]
-        tl, tu = t[y[idx] >= 3], t[y[idx] < 3]
-        for i, ti in zip(L, tl):
-            for j in U[np.abs(tu - ti) <= 30]:
-                wins.append(float(pred[i] > pred[j]) + 0.5 * (pred[i] == pred[j]))
-    return np.mean(wins) if wins else np.nan, len(wins)
+    pi, pj = _burst_pairs(y, rows, groups)
+    return _score_pairs(pred, pi, pj)
 
 
 def centred(X, groups):
-    X = X.copy()
-    for g in np.unique(groups):
-        m = groups == g
-        X[m] -= X[m].mean(0)
-    return X
+    if not len(X):
+        return X.copy()
+    from scipy.sparse import csr_matrix
+    _, inv, cnt = np.unique(groups, return_inverse=True, return_counts=True)
+    G = csr_matrix((np.ones(len(inv), dtype=X.dtype), (inv, np.arange(len(inv)))), shape=(len(cnt), len(inv)))
+    return X - ((G @ X) / cnt[:, None].astype(X.dtype))[inv]
 
 
 def train():
+    import lightgbm as lgb
     from sklearn.decomposition import PCA
     from sklearn.ensemble import HistGradientBoostingClassifier
     from sklearn.model_selection import GroupKFold
 
-    rows, y, groups = dataset()
+    lib = library()
+    stars = lib[1]
+    rows, y, groups = dataset(lib)
     liked = (y >= 3).astype(int)
     P.log(f'{len(y)} labelled photos in {len(np.unique(groups))} events: {liked.sum()} liked, '
           f'{(y == 2).sum()} kept, {(y <= 1).sum()} rejected/low')
-    cnt = dict(zip(*np.unique(groups, return_counts=True)))
-    w = np.array([1.0 / cnt[g] for g in groups])  # event-balanced: a 400-photo shoot mustn't outvote ten small ones
-    stars = library()[1]
+    _, inv, cnt = np.unique(groups, return_inverse=True, return_counts=True)
+    w = 1.0 / cnt[inv]  # event-balanced: a 400-photo shoot mustn't outvote ten small ones
     w[np.isin(groups, clean_events(rows, y, groups, stars)[1])] *= CLEAN_WEIGHT
     w *= len(w) / w.sum()
     F = P.taste_features(rows)
@@ -440,14 +480,10 @@ def train():
                               reg_lambda=1.0, verbose=-1).fit(
             X[tr], y[tr].clip(0, 5).astype(int), group=np.unique(groups[tr], return_counts=True)[1])
     kinds = {'gb': (m, oof)}
-    try:  # same features, a ranking objective within each event
-        import lightgbm as lgb
-        rank_oof = np.zeros(len(y))
-        for tr, te in folds:
-            rank_oof[te] = ranker_fit(tr).predict(X[te])
-        kinds['lambdarank'] = (report(f'lambdarank {name}', rank_oof), rank_oof)
-    except ImportError:
-        pass
+    rank_oof = np.zeros(len(y))  # same features, a ranking objective within each event
+    for tr, te in folds:
+        rank_oof[te] = ranker_fit(tr).predict(X[te])
+    kinds['lambdarank'] = (report(f'lambdarank {name}', rank_oof), rank_oof)
 
     # Optional full 1152-dim linear probe on event-centered SigLIP (PCA-64 discards fine semantic directions).
     # Evaluated strictly out-of-fold and kept only if blending measurably lifts AUC + burst win-rate.
@@ -512,7 +548,9 @@ def clean_events(rows, y, groups, stars):
     """Events whose liked photos are your starred or rated camera originals: (liked-and-clean mask, events)."""
     clean = np.array([y_ >= 3 and (os.path.normcase(r['path']) in stars or (r['rating'] or 0) >= 3)
                       and not P.human_pick(r['path']) for r, y_ in zip(rows, y)])
-    return clean, [g for g in np.unique(groups) if clean[groups == g].sum() >= 5 and ((groups == g) & (y < 3)).sum() >= 10]
+    ug, inv = np.unique(groups, return_inverse=True)
+    ev = ug[(np.bincount(inv, weights=clean) >= 5) & (np.bincount(inv, weights=(y < 3)) >= 10)].tolist()
+    return clean, ev
 
 
 def tune(rows, y, groups, taste_oof, stars):
@@ -541,20 +579,27 @@ def tune(rows, y, groups, taste_oof, stars):
         for k, v in t.items():
             terms.setdefault(k, np.zeros(len(Y)))[ii] = v
     events = np.unique(G)
+    ev_slices = _event_slices(Y, G)
+    pi, pj = _burst_pairs(Y, R, G)
 
-    auc = lambda s: event_metrics(s, Y, G)['auc']
-    burst = lambda s: burst_metric(s, Y, R, G)[0]  # your frame over the ones shot within 30 s of it
+    auc = lambda s: float(np.mean([roc_auc_score(pos, s[ii]) for ii, pos in ev_slices])) if ev_slices else np.nan
+    burst = lambda s: _score_pairs(s, pi, pj)[0]  # your frame over the ones shot within 30 s of it
 
     tuned = ('taste', 'fgaes', 'aesthetic', 'allure', 'vlm')
+    base = (sum((P.W.get(k, 0.0) * v for k, v in terms.items() if not k.startswith('probe_') and k not in tuned + ('rated',)),
+                np.zeros(len(Y)))
+            + sum((P.W['probe'] * wt * terms['probe_' + n] for n, _, _, wt in P.PROBES), np.zeros(len(Y))))
+    T_tuned = [terms[k] for k in tuned]
 
     def total(*w):
-        s = sum(P.W.get(k, 0.0) * v for k, v in terms.items() if not k.startswith('probe_') and k not in tuned + ('rated',))
-        s += sum(P.W['probe'] * wt * terms['probe_' + n] for n, _, _, wt in P.PROBES)
-        return s + sum(w_ * terms[k] for k, w_ in zip(tuned, w))
+        return base + sum(w_ * t_ for w_, t_ in zip(w, T_tuned))
     # allure starts at 0.5, not 0: I want it counted, and my stars come mostly from older folders, few of
     # them con shoots.
-    grid = [(auc(s) + burst(s), auc(s), burst(s), w) for w in itertools.product(
-        (2.5, 3.5, 5.0, 7.0), (0.0, 0.5, 1.0), (0.0, 0.5, 1.5), (0.5, 1.0, 1.5, 2.5), (0.75, 1.5)) for s in [total(*w)]]
+    grid = []
+    for w in itertools.product((2.5, 3.5, 5.0, 7.0), (0.0, 0.5, 1.0), (0.0, 0.5, 1.5), (0.5, 1.0, 1.5, 2.5), (0.75, 1.5)):
+        s = total(*w)
+        a_, b_ = auc(s), burst(s)
+        grid.append((a_ + b_, a_, b_, w))
     # Near-ties (within 0.003) go to the setting that keeps the most FGAesQ + aesthetic + allure weight:
     # my clean events are mostly older starred folders, so hedge for con shoots, where those help.
     top = max(g[0] for g in grid)

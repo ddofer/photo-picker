@@ -1,4 +1,4 @@
-"""Optional direct commercial VLM second pass (zero extra dependencies: stdlib urllib + json + base64).
+"""Optional direct commercial VLM second pass (httpx + json-repair).
 
 Invoked lazily from picker.py via `--llm gemini|claude|openai` after a local picker run:
   uv run picker.py "<folder>" --llm gemini [--llm-brief "best travel shots"] [--yes]
@@ -12,16 +12,37 @@ import json
 import os
 import re
 import sys
-import urllib.error
-import urllib.parse
-import urllib.request
+import time
 
-# Default models and conservative input-token pricing (USD per 1M input tokens) for cost guards.
+import httpx
+import json_repair
+
+# Default models and conservative pricing (input, output USD per 1M tokens) for cost guards.
 DEFAULTS = {
-    'gemini': ('gemini-2.5-flash', 0.30, ('GEMINI_API_KEY', 'GOOGLE_API_KEY')),
-    'claude': ('claude-sonnet-4-5', 3.00, ('ANTHROPIC_API_KEY',)),
-    'openai': ('gpt-4.1-mini', 0.40, ('OPENAI_API_KEY',)),
+    'gemini': ('gemini-3.5-flash-lite', 0.30, 2.50, ('GEMINI_API_KEY', 'GOOGLE_API_KEY')),
+    'claude': ('claude-sonnet-5-5', 2.00, 10.00, ('ANTHROPIC_API_KEY',)),
+    'openai': ('gpt-4.1-mini', 0.40, 1.60, ('OPENAI_API_KEY',)),
 }
+
+# Prefix pricing table (input, output USD per 1M tokens) for --llm-model overrides (more specific prefixes first).
+_MODEL_PRICES = (
+    ('claude-opus', (15.0, 75.0)),
+    ('claude-sonnet-5', (2.0, 10.0)),
+    ('claude-sonnet', (3.0, 15.0)),
+    ('claude-haiku', (1.0, 5.0)),
+    ('gemini-3.8-flash', (1.50, 7.50)),
+    ('gemini-3.5-flash-lite', (0.30, 2.50)),
+    ('gemini-2.5-pro', (1.25, 10.0)),
+    ('gemini-3', (1.50, 10.0)),
+    ('gpt-5-mini', (0.25, 2.00)),
+    ('gpt-5-nano', (0.05, 0.40)),
+    ('gpt-5', (1.25, 10.0)),
+    ('gpt-4.1-mini', (0.40, 1.60)),
+    ('gpt-4.1-nano', (0.10, 0.40)),
+    ('gpt-4.1', (2.00, 8.00)),
+    ('o3', (2.00, 8.00)),
+    ('o4-mini', (1.10, 4.40)),
+)
 
 SYSTEM_PROMPT = """You are a senior photo editor doing a fast second pass over a photographer's pre-culled contact sheets.
 Local CV/VLM models already filtered blur, junk, and bursts, but they systematically:
@@ -48,7 +69,7 @@ Rules:
 
 
 def _api_key(provider):
-    _, _, env_names = DEFAULTS[provider]
+    _, _, _, env_names = DEFAULTS[provider]
     for name in env_names:
         val = os.environ.get(name, '').strip()
         if val:
@@ -56,9 +77,10 @@ def _api_key(provider):
     raise SystemExit(f'Missing API key for --llm {provider}: set {" or ".join(env_names)}.')
 
 
-def estimate_cost_usd(provider, est_tokens):
-    _, usd_per_m, _ = DEFAULTS[provider]
-    return (est_tokens / 1_000_000.0) * usd_per_m + 0.01
+def estimate_cost_usd(provider, est_tokens, model=None, n_batches=1):
+    name = (model or DEFAULTS[provider][0]).lower()
+    in_usd, out_usd = next((p for pref, p in _MODEL_PRICES if name.startswith(pref)), DEFAULTS[provider][1:3])
+    return (est_tokens / 1_000_000.0) * in_usd + (max(1, n_batches) * 1500 / 1_000_000.0) * out_usd
 
 
 def _b64_jpeg(path):
@@ -66,26 +88,35 @@ def _b64_jpeg(path):
         return base64.b64encode(f.read()).decode('ascii')
 
 
-def _safe_url(url):
-    p = urllib.parse.urlsplit(url)
-    return urllib.parse.urlunsplit((p.scheme, p.netloc, p.path, '', ''))
+_RETRY_STATUS = frozenset({429, 500, 502, 503, 529})
 
 
-def _post_json(url, payload, headers, timeout=180):
-    req = urllib.request.Request(
-        url, data=json.dumps(payload).encode('utf-8'),
-        headers={'Content-Type': 'application/json', **headers}, method='POST')
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode('utf-8'))
-    except urllib.error.HTTPError as e:
-        body = e.read().decode('utf-8', errors='replace')[:400]
-        raise RuntimeError(f'HTTP {e.code} from {_safe_url(url)}: {body}') from e
-    except (urllib.error.URLError, TimeoutError, OSError) as e:
-        raise RuntimeError(f'Network error calling {_safe_url(url)}: {e}') from e
+def _post_json(url, payload, headers, timeout=180, client=None):
+    def _send(c):
+        for attempt in range(3):
+            try:
+                resp = c.post(url, json=payload, headers=headers, timeout=timeout)
+            except httpx.TransportError as e:
+                if attempt < 2:
+                    time.sleep(2 ** attempt)
+                    continue
+                safe = str(httpx.URL(url).copy_with(query=None))
+                raise RuntimeError(f'Network error calling {safe}: {e}') from e
+            if resp.status_code in _RETRY_STATUS and attempt < 2:
+                time.sleep(2 ** attempt)
+                continue
+            if resp.is_error:
+                safe = str(resp.request.url.copy_with(query=None))
+                raise RuntimeError(f'HTTP {resp.status_code} from {safe}: {resp.text[:400]}')
+            return resp.json()
+
+    if client is not None:
+        return _send(client)
+    with httpx.Client(timeout=timeout) as c:
+        return _send(c)
 
 
-def call_vlm(provider, model, api_key, text_prompt, sheet_paths):
+def call_vlm(provider, model, api_key, text_prompt, sheet_paths, client=None):
     """Send text + JPEG contact sheets to Gemini, Claude, or OpenAI and return raw text response."""
     if provider == 'gemini':
         parts = [{'text': text_prompt}]
@@ -99,7 +130,7 @@ def call_vlm(provider, model, api_key, text_prompt, sheet_paths):
             'contents': [{'role': 'user', 'parts': parts}],
             'generationConfig': {'temperature': 0.2, 'responseMimeType': 'application/json'},
         }
-        res = _post_json(url, body, {'x-goog-api-key': api_key})
+        res = _post_json(url, body, {'x-goog-api-key': api_key}, client=client)
         cands = res.get('candidates') or []
         if not cands or 'content' not in cands[0]:
             reason = cands[0].get('finishReason') if cands else res.get('promptFeedback')
@@ -112,11 +143,11 @@ def call_vlm(provider, model, api_key, text_prompt, sheet_paths):
             content.append({'type': 'text', 'text': f'Sheet: {os.path.basename(sp)}'})
             content.append({'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/jpeg', 'data': _b64_jpeg(sp)}})
         body = {
-            'model': model, 'max_tokens': 4096, 'temperature': 0.2,
+            'model': model, 'max_tokens': 8192, 'temperature': 0.2,
             'system': SYSTEM_PROMPT, 'messages': [{'role': 'user', 'content': content}],
         }
         res = _post_json('https://api.anthropic.com/v1/messages', body,
-                         {'x-api-key': api_key, 'anthropic-version': '2023-06-01'})
+                         {'x-api-key': api_key, 'anthropic-version': '2023-06-01'}, client=client)
         text = ''.join(b.get('text', '') for b in res.get('content', []) if b.get('type') == 'text')
         if not text:
             raise RuntimeError(f'Claude returned empty content (stop_reason: {res.get("stop_reason")})')
@@ -128,11 +159,13 @@ def call_vlm(provider, model, api_key, text_prompt, sheet_paths):
             content.append({'type': 'text', 'text': f'Sheet: {os.path.basename(sp)}'})
             content.append({'type': 'image_url', 'image_url': {'url': f'data:image/jpeg;base64,{_b64_jpeg(sp)}', 'detail': 'high'}})
         body = {
-            'model': model, 'temperature': 0.2, 'response_format': {'type': 'json_object'},
+            'model': model, 'response_format': {'type': 'json_object'},
             'messages': [{'role': 'system', 'content': SYSTEM_PROMPT}, {'role': 'user', 'content': content}],
         }
+        if not re.match(r'^(?:gpt-5|o[134])', model, re.I):
+            body['temperature'] = 0.2
         res = _post_json('https://api.openai.com/v1/chat/completions', body,
-                         {'Authorization': f'Bearer {api_key}'})
+                         {'Authorization': f'Bearer {api_key}'}, client=client)
         choices = res.get('choices') or []
         msg = choices[0].get('message', {}) if choices else {}
         text = msg.get('content')
@@ -144,21 +177,16 @@ def call_vlm(provider, model, api_key, text_prompt, sheet_paths):
 
 
 def parse_json_response(raw):
-    """Extract the first valid JSON object even if wrapped in markdown fences or trailing prose."""
+    """Extract/repair the JSON object returned by an LLM (handles fences, trailing commas, truncation)."""
     s = (raw or '').strip()
-    if s.startswith('```'):
-        s = re.sub(r'^```(?:json)?\s*|\s*```$', '', s, flags=re.S).strip()
-    dec = json.JSONDecoder()
-    idx = 0
-    while (pos := s.find('{', idx)) != -1:
-        try:
-            obj, _ = dec.raw_decode(s, pos)
-            if isinstance(obj, dict):
-                return obj
-        except json.JSONDecodeError:
-            pass
-        idx = pos + 1
-    raise ValueError(f'LLM response did not contain a JSON object: {s[:200]}')
+    if not s:
+        raise ValueError('LLM returned empty response')
+    obj = json_repair.loads(s)
+    if isinstance(obj, list):
+        obj = next((x for x in obj if isinstance(x, dict)), None)
+    if not isinstance(obj, dict):
+        raise ValueError(f'LLM response did not contain a JSON object: {s[:200]}')
+    return obj
 
 
 def sanitize_edits(merged, photos, rejected_fn):
@@ -176,8 +204,10 @@ def sanitize_edits(merged, photos, rejected_fn):
             return None
 
     def clean_list(xs):
+        if not isinstance(xs, (list, tuple, set)):
+            return []
         out = []
-        for x in xs or []:
+        for x in xs:
             v = to_id(x)
             if v is not None and v not in out:
                 out.append(v)
@@ -187,7 +217,12 @@ def sanitize_edits(merged, photos, rejected_fn):
     add = [i for i in clean_list(merged.get('add')) if not rejected_fn(photos[i]) and not is_kept(i)]
     swap, used_targets = {}, set()
     raw_swap = merged.get('swap') or {}
-    items = raw_swap.items() if isinstance(raw_swap, dict) else raw_swap
+    if isinstance(raw_swap, dict):
+        items = raw_swap.items()
+    elif isinstance(raw_swap, list):
+        items = [it for it in raw_swap if isinstance(it, (list, tuple)) and len(it) == 2]
+    else:
+        items = ()
     for k, v in items:
         oi, ni = to_id(k), to_id(v)
         if (oi is not None and ni is not None and oi != ni
@@ -206,17 +241,21 @@ def sanitize_edits(merged, photos, rejected_fn):
                            f'(with only {len(add)} adds); aborting to protect your selection.')
 
     captions = {}
-    for k, v in (merged.get('captions') or {}).items():
-        i = to_id(k)
-        if i is not None and not rejected_fn(photos[i]) and isinstance(v, str) and v.strip():
-            captions[str(i)] = v.strip()
+    raw_caps = merged.get('captions')
+    if isinstance(raw_caps, dict):
+        for k, v in raw_caps.items():
+            i = to_id(k)
+            if i is not None and not rejected_fn(photos[i]) and isinstance(v, str) and v.strip():
+                captions[str(i)] = v.strip()
     keywords = {}
-    for k, v in (merged.get('keywords') or {}).items():
-        i = to_id(k)
-        if i is not None and not rejected_fn(photos[i]) and isinstance(v, list):
-            kws = [str(w).strip().lower() for w in v if str(w).strip()][:8]
-            if kws:
-                keywords[str(i)] = kws
+    raw_kws = merged.get('keywords')
+    if isinstance(raw_kws, dict):
+        for k, v in raw_kws.items():
+            i = to_id(k)
+            if i is not None and not rejected_fn(photos[i]) and isinstance(v, list):
+                kws = [str(w).strip().lower() for w in v if w is not None and str(w).strip()][:8]
+                if kws:
+                    keywords[str(i)] = kws
     order = clean_list(merged.get('order'))
     return dict(drop=sorted(drop_set), add=add, swap=swap, captions=captions, keywords=keywords, order=order)
 
@@ -250,7 +289,8 @@ def run(out_dir, provider='gemini', model=None, brief='', max_bench=150, max_cos
     api_key = _api_key(provider)
     model_name = model or DEFAULTS[provider][0]
     pack = P.agent_pack(out_dir, max_bench=max_bench)
-    est_usd = estimate_cost_usd(provider, pack['est_tokens'])
+    batches = _group_sheets_by_day(pack['sheets'])
+    est_usd = estimate_cost_usd(provider, pack['est_tokens'], model=model_name, n_batches=len(batches))
     P.log(f'LLM pass ({provider}/{model_name}): {len(pack["sheets"])} sheets, '
           f'~{pack["est_tokens"] / 1000:.0f}k tokens (~${est_usd:.2f} est.)')
     if est_usd > max_cost:
@@ -265,44 +305,45 @@ def run(out_dir, provider='gemini', model=None, brief='', max_bench=150, max_cos
             return
 
     manifest_path = os.path.join(pack['dir'], 'manifest.tsv')
-    manifest_lines = open(manifest_path, encoding='utf-8').read().splitlines()
+    with open(manifest_path, encoding='utf-8') as f:
+        manifest_lines = f.read().splitlines()
     header, body_lines = manifest_lines[0], manifest_lines[1:]
-    batches = _group_sheets_by_day(pack['sheets'])
 
     merged = dict(drop=[], add=[], swap={}, captions={}, keywords={}, order=[])
     notes, errors = [], []
-    for idx, (day, chunk_sheets) in enumerate(batches, 1):
-        if day == 'ties':
-            day_rows = [l for l in body_lines if l.split('\t')[11]]  # scenes that have burst alternates
-            label = 'Burst tie-breaks'
-        else:
-            day_rows = [l for l in body_lines if l.split('\t')[1] == str(day)]
-            label = f'Day {day}'
-        prompt = (
-            f'{label} (batch {idx}/{len(batches)}). '
-            + (f'Photographer brief: {brief}\n' if brief else 'Brief: appealing, varied keepers worth sharing.\n')
-            + ('Focus on choosing the best frame in each close-call burst using "swap".\n' if day == 'ties' else '')
-            + 'Manifest:\n' + header + '\n' + '\n'.join(day_rows)
-        )
-        P.log(f'  calling {provider}/{model_name} on {label} ({len(chunk_sheets)} sheets)...')
-        try:
-            raw = call_vlm(provider, model_name, api_key, prompt, chunk_sheets)
-            parsed = parse_json_response(raw)
-        except Exception as e:
-            P.log(f'  warning: batch {idx} ({label}) failed ({e}); keeping prior batches')
-            errors.append(f'{label}: {e}')
-            continue
-        merged['drop'].extend(parsed.get('drop') or [])
-        merged['add'].extend(parsed.get('add') or [])
-        merged['order'].extend(parsed.get('order') or [])
-        if isinstance(parsed.get('swap'), dict):
-            merged['swap'].update(parsed['swap'])
-        if isinstance(parsed.get('captions'), dict):
-            merged['captions'].update(parsed['captions'])
-        if isinstance(parsed.get('keywords'), dict):
-            merged['keywords'].update(parsed['keywords'])
-        if parsed.get('notes'):
-            notes.append(f'{label}: {parsed["notes"]}')
+    with httpx.Client(timeout=180.0) as client:
+        for idx, (day, chunk_sheets) in enumerate(batches, 1):
+            if day == 'ties':
+                day_rows = [l for l in body_lines if l.split('\t')[11]]  # scenes that have burst alternates
+                label = 'Burst tie-breaks'
+            else:
+                day_rows = [l for l in body_lines if l.split('\t')[1] == str(day)]
+                label = f'Day {day}'
+            prompt = (
+                f'{label} (batch {idx}/{len(batches)}). '
+                + (f'Photographer brief: {brief}\n' if brief else 'Brief: appealing, varied keepers worth sharing.\n')
+                + ('Focus on choosing the best frame in each close-call burst using "swap".\n' if day == 'ties' else '')
+                + 'Manifest:\n' + header + '\n' + '\n'.join(day_rows)
+            )
+            P.log(f'  calling {provider}/{model_name} on {label} ({len(chunk_sheets)} sheets)...')
+            try:
+                raw = call_vlm(provider, model_name, api_key, prompt, chunk_sheets, client=client)
+                parsed = parse_json_response(raw)
+            except Exception as e:
+                P.log(f'  warning: batch {idx} ({label}) failed ({e}); keeping prior batches')
+                errors.append(f'{label}: {e}')
+                continue
+            for k in ('drop', 'add', 'order'):
+                if isinstance(parsed.get(k), list):
+                    merged[k].extend(parsed[k])
+            if isinstance(parsed.get('swap'), dict):
+                merged['swap'].update(parsed['swap'])
+            if isinstance(parsed.get('captions'), dict):
+                merged['captions'].update(parsed['captions'])
+            if isinstance(parsed.get('keywords'), dict):
+                merged['keywords'].update(parsed['keywords'])
+            if parsed.get('notes'):
+                notes.append(f'{label}: {parsed["notes"]}')
 
     if len(errors) == len(batches) and batches:
         raise SystemExit(f'All LLM batches failed (first error: {errors[0]})')

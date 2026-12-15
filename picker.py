@@ -16,7 +16,7 @@ Output: "<folder> (picker)" with rank-named share copies of the picks (upright,
 shortest side <= 7000px, optionally signed bottom-right with --watermark; short caption embedded when
 exiftool is on PATH), captions.txt and picker.json.
 """
-import argparse, contextlib, io, json, os, queue, re, shutil, subprocess, sys, tempfile, threading, time, warnings, webbrowser
+import argparse, atexit, base64, contextlib, io, json, math, os, queue, re, shutil, socket, subprocess, sys, tempfile, threading, time, warnings, webbrowser
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -50,7 +50,11 @@ YUNET_URL = 'https://github.com/opencv/opencv_zoo/raw/main/models/face_detection
 LANDMARKER_URL = ('https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/'
                   'float16/1/face_landmarker.task')
 AES_URL = 'https://github.com/discus0434/aesthetic-predictor-v2-5/raw/main/models/aesthetic_predictor_v2_5.pth'
-VLM = 'Qwen/Qwen3-VL-8B-Instruct'  # loaded 4-bit (NF4) to fit 16GB; ~1.7x slower than 4B, clearly better judge
+VLM = 'Qwen/Qwen3-VL-8B-Instruct'  # PyTorch NF4 fallback when llama-server isn't installed
+# Default GGUF VLM when llama-server is available (strictly Pareto over Qwen3-VL-8B NF4 on 16 real shoots:
+# +0.019 rating AUC, +0.145 eyes_sharp, +12pts real burst picking, faster, -4 GB VRAM).
+VLM_GGUF = ('unsloth/Qwen3.5-9B-GGUF', 'Qwen3.5-9B-Q4_K_M.gguf', 'mmproj-F16.gguf')
+VLM_GGUF_FAST = ('ggml-org/Qwen3.5-4B-GGUF', 'Qwen3.5-4B-Q4_K_M.gguf', 'mmproj-Qwen3.5-4B-BF16.gguf')
 MAX_SHORT = 7000  # share copies: shortest side, px (a 24-61MP frame passes through unscaled)
 WATERMARK = os.environ.get('PICKER_WATERMARK', '')  # signature on share copies, '\n' for a new line; '' = none
 VLM_SIDE = 768  # long edge fed to the VLM: ~380 visual tokens, enough to see eyes on a half-body shot
@@ -1597,6 +1601,355 @@ class Vlm:
                 out += self.proc.batch_decode(g[:, x['input_ids'].shape[1]:], skip_special_tokens=True)
         return [parse_caption(t) for t in out]
 
+    def close(self):
+        if hasattr(self, 'model'):
+            del self.model
+            self.torch.cuda.empty_cache()
+
+
+def find_llama_server():
+    """Locate a llama-server executable: $LLAMA_SERVER, PATH, or CACHE_DIR/llama-bin/."""
+    env = os.environ.get('LLAMA_SERVER')
+    if env and os.path.isfile(env):
+        return env
+    exe = shutil.which('llama-server')
+    if exe:
+        return exe
+    cand = os.path.join(CACHE_DIR, 'llama-bin', 'llama-server.exe' if os.name == 'nt' else 'llama-server')
+    return cand if os.path.isfile(cand) else None
+
+
+def resolve_vlm_spec(backend='auto'):
+    """Resolve the active VLM backend -> ('gguf', repo, gguf, mmproj) or ('hf', VLM)."""
+    if backend == 'hf':
+        return ('hf', VLM)
+    if backend == 'gguf-fast':
+        return ('gguf', *VLM_GGUF_FAST)
+    if backend == 'gguf':
+        return ('gguf', *VLM_GGUF)
+    return ('gguf', *VLM_GGUF) if find_llama_server() else ('hf', VLM)
+
+
+def vlm_id_str(spec=None):
+    """Stable identifier for the resolved VLM backend (used in vlm_key and logs)."""
+    spec = spec or resolve_vlm_spec('auto')
+    return f'gguf:{spec[1]}/{spec[2]}' if spec[0] == 'gguf' else spec[1]
+
+
+def _extract_top_probs(tok_entry):
+    out = {}
+    tops = tok_entry.get('top_logprobs') or []
+    if not tops and 'token' in tok_entry and 'logprob' in tok_entry:
+        tops = [{'token': tok_entry['token'], 'logprob': tok_entry['logprob']}]
+    for item in tops:
+        t = item['token'].strip()
+        lp = item.get('logprob')
+        if lp is None or not math.isfinite(lp):
+            continue
+        out[t] = out.get(t, 0.0) + math.exp(lp)
+    return out
+
+
+def _build_compact_ask_grammar(questions):
+    """Build a compact 1-pass prompt + N-token GBNF grammar for any list of (text, kind) questions."""
+    if len(questions) == 1:
+        q, kind = questions[0]
+        g = 'root ::= [1-5]' if kind == 'rate' else 'root ::= ("Yes" | "No")'
+        return q, g, 1
+    lines = []
+    for idx, (q, kind) in enumerate(questions, 1):
+        clean_q = q.replace(' Answer with a single digit.', '').replace(' Answer yes or no.', '')
+        lines.append(f'{idx}. {clean_q} ({"1-5" if kind == "rate" else "Yes/No"})')
+    first_desc = 'a digit 1-5' if questions[0][1] == 'rate' else 'Yes or No'
+    example = ' '.join('4' if k == 'rate' else ('Yes' if i % 2 else 'No') for i, (_, k) in enumerate(questions))
+    prompt = (
+        f'Answer all {len(questions)} questions about this photo on one line separated by single spaces, '
+        f'with no numbering (1st is {first_desc}; e.g. "{example}"):\n' + '\n'.join(lines)
+    )
+    parts = []
+    for i, (_, kind) in enumerate(questions):
+        if i == 0:
+            parts.append('[1-5]' if kind == 'rate' else '("Yes" | "No")')
+        else:
+            parts.append('(" 1" | " 2" | " 3" | " 4" | " 5")' if kind == 'rate' else '(" Yes" | " No")')
+    return prompt, 'root ::= ' + ' '.join(parts), len(questions) + 4
+
+
+def _parse_compact_ask_logprobs(resp_json, questions):
+    """Extract calibrated expected ratings (1-5) and P(Yes) values from llama-server logprobs."""
+    lp_content = (resp_json['choices'][0].get('logprobs') or {}).get('content') or []
+    ans_toks = [te for te in lp_content if te.get('token', '').strip()]
+    if len(ans_toks) < len(questions):
+        txt = resp_json['choices'][0]['message'].get('content', '')
+        raise ValueError(f'Expected {len(questions)} answer tokens, got {len(ans_toks)}: {txt!r}')
+    vals = []
+    for te, (_, kind) in zip(ans_toks[:len(questions)], questions):
+        pmap = _extract_top_probs(te)
+        if kind == 'rate':
+            probs = np.array([pmap.get(str(d), 0.0) for d in range(1, 6)], dtype=float)
+            s = probs.sum()
+            if s > 0:
+                vals.append(float((probs / s) @ np.arange(1.0, 6.0)))
+            else:
+                tok = te['token'].strip()
+                vals.append(float(tok) if tok.isdigit() else 3.0)
+        else:
+            py = pmap.get('Yes', 0.0) + pmap.get('yes', 0.0)
+            pn = pmap.get('No', 0.0) + pmap.get('no', 0.0)
+            s = py + pn
+            vals.append(float(py / s) if s > 0 else (1.0 if te['token'].strip().lower().startswith('y') else 0.0))
+    return vals
+
+
+def _parse_choice_logprobs(resp_json, k):
+    """Extract a normalized probability distribution over choices '1'..'k' from top_logprobs."""
+    lp_content = (resp_json['choices'][0].get('logprobs') or {}).get('content') or []
+    if lp_content:
+        pmap = _extract_top_probs(lp_content[0])
+        probs = np.array([pmap.get(str(d), 0.0) for d in range(1, k + 1)], dtype=float)
+        s = probs.sum()
+        if s > 0:
+            return probs / s
+    txt = resp_json['choices'][0]['message'].get('content', '').strip()
+    if txt.isdigit() and 1 <= int(txt) <= k:
+        p = np.zeros(k)
+        p[int(txt) - 1] = 1.0
+        return p
+    return np.full(k, 1.0 / k)
+
+
+def _img_data_url(path, side=VLM_SIDE, quality=90):
+    im = upright(path, side)
+    buf = io.BytesIO()
+    im.save(buf, format='JPEG', quality=quality)
+    return 'data:image/jpeg;base64,' + base64.b64encode(buf.getvalue()).decode('ascii')
+
+
+class GgufVlm:
+    """Local GGUF VLM backed by llama-server (CUDA/Metal/Vulkan). Drop-in API parity with Vlm."""
+
+    def __init__(self, repo, gguf_file, mmproj_file, server_exe=None, np_slots=8, ctx_per_slot=2048):
+        import httpx
+        from huggingface_hub import hf_hub_download
+        self.exe = server_exe or find_llama_server()
+        if not self.exe:
+            raise RuntimeError(
+                'llama-server not found (install llama.cpp on PATH, set $LLAMA_SERVER, or put it in '
+                f'{os.path.join(CACHE_DIR, "llama-bin")}; or pass --vlm-backend hf)')
+        self.id = f'gguf:{repo}/{gguf_file}'
+        self.np_slots = max(1, int(np_slots))
+        self._proc = None
+        self._client = None
+        self._log_file = None
+
+        def _dl(fn):
+            try:
+                return hf_hub_download(repo, fn, local_files_only=True)
+            except OSError:
+                os.environ.setdefault('HF_HUB_DISABLE_XET', '1')
+                log(f'downloading {repo}/{fn} (once)')
+                return hf_hub_download(repo, fn)
+
+        model_path, mmproj_path = _dl(gguf_file), _dl(mmproj_file)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(('127.0.0.1', 0))
+            port = s.getsockname()[1]
+        self.base_url = f'http://127.0.0.1:{port}'
+        cmd = [
+            self.exe, '-m', model_path, '--mmproj', mmproj_path,
+            '-ngl', '99', '-fa', 'on',
+            '-c', str(ctx_per_slot * self.np_slots),
+            '-b', '4096', '-ub', '4096',
+            '-np', str(self.np_slots),
+            '--reasoning', 'off',
+            '--host', '127.0.0.1', '--port', str(port), '--no-ui',
+        ]
+        self._log_file = tempfile.NamedTemporaryFile(prefix='picker_llama_', suffix='.log', mode='w+',
+                                                     encoding='utf-8', errors='replace', delete=False)
+        self._proc = subprocess.Popen(cmd, cwd=os.path.dirname(self.exe) or None,
+                                      stdout=self._log_file, stderr=subprocess.STDOUT)
+        atexit.register(self.close)
+        limits = httpx.Limits(max_connections=self.np_slots * 2, max_keepalive_connections=self.np_slots * 2)
+        self._client = httpx.Client(timeout=180.0, trust_env=False, limits=limits)
+        ready = False
+        try:
+            for _ in range(480):
+                if self._proc.poll() is not None:
+                    raise RuntimeError(f'llama-server exited early ({self._proc.returncode}); log: {self._log_file.name}')
+                try:
+                    if self._client.get(f'{self.base_url}/health').status_code == 200:
+                        ready = True
+                        break
+                except httpx.TransportError:
+                    pass
+                time.sleep(0.25)
+            if not ready:
+                raise RuntimeError(f'llama-server timed out waiting for /health; log: {self._log_file.name}')
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        proc, client, lf = self._proc, self._client, self._log_file
+        self._proc = self._client = self._log_file = None
+        if client is not None:
+            with contextlib.suppress(Exception):
+                client.close()
+        if proc is not None and proc.poll() is None:
+            with contextlib.suppress(Exception):
+                proc.terminate()
+                proc.wait(timeout=10)
+            if proc.poll() is None:
+                with contextlib.suppress(Exception):
+                    proc.kill()
+                    proc.wait(timeout=5)
+        if lf is not None:
+            name = lf.name
+            with contextlib.suppress(Exception):
+                lf.close()
+            with contextlib.suppress(OSError):
+                os.remove(name)
+
+    def _chat(self, content, grammar=None, max_tokens=16, logprobs=True, top_logprobs=10):
+        payload = {
+            'model': 'local',
+            'messages': [{'role': 'user', 'content': content}],
+            'temperature': 0.0,
+            'max_tokens': max_tokens,
+            'chat_template_kwargs': {'enable_thinking': False},
+        }
+        if logprobs:
+            payload['logprobs'] = True
+            payload['top_logprobs'] = top_logprobs
+        if grammar is not None:
+            payload['grammar'] = grammar
+        r = self._client.post(f'{self.base_url}/v1/chat/completions', json=payload)
+        r.raise_for_status()
+        return r.json()
+
+    def _run_pipelined(self, paths, fn, progress=False):
+        """Decode + JPEG-encode images ahead of HTTP workers so disk I/O overlaps 100% with GPU inference."""
+        if not paths:
+            return []
+        out = [None] * len(paths)
+        done = [0]
+        done_lock = threading.Lock()
+        q = queue.Queue(maxsize=max(16, self.np_slots * 3))
+        err = []
+
+        def producer():
+            try:
+                with ThreadPoolExecutor(min(8, os.cpu_count() or 4)) as dex:
+                    futs = deque()
+                    it = iter(enumerate(paths))
+                    for _ in range(min(len(paths), self.np_slots * 3)):
+                        idx, p = next(it)
+                        futs.append((idx, dex.submit(_img_data_url, p)))
+                    while futs:
+                        idx, fut = futs.popleft()
+                        q.put((idx, fut.result()))
+                        try:
+                            nidx, np_ = next(it)
+                            futs.append((nidx, dex.submit(_img_data_url, np_)))
+                        except StopIteration:
+                            pass
+            except BaseException as e:
+                err.append(e)
+            finally:
+                for _ in range(self.np_slots):
+                    q.put(None)
+
+        def worker():
+            while True:
+                item = q.get()
+                if item is None:
+                    return
+                idx, url = item
+                try:
+                    out[idx] = fn(url)
+                    if progress:
+                        with done_lock:
+                            done[0] += 1
+                            if done[0] % 32 == 0 or done[0] == len(paths):
+                                print(f'\r  {done[0]}/{len(paths)}', end='', flush=True)
+                except BaseException as e:
+                    err.append(e)
+                    return
+
+        pt = threading.Thread(target=producer, daemon=True)
+        pt.start()
+        with ThreadPoolExecutor(self.np_slots) as wex:
+            wfuts = [wex.submit(worker) for _ in range(self.np_slots)]
+            for wf in wfuts:
+                wf.result()
+        pt.join()
+        if progress:
+            print()
+        if err:
+            raise err[0]
+        return out
+
+    def ask(self, paths, questions):
+        prompt, grammar, max_toks = _build_compact_ask_grammar(questions)
+        single = len(questions) == 1
+
+        def _one(url):
+            content = [{'type': 'image_url', 'image_url': {'url': url}}, {'type': 'text', 'text': prompt}]
+            if single:
+                resp = self._chat(content, grammar=None, max_tokens=1, logprobs=True, top_logprobs=20)
+                pmap = _extract_top_probs(((resp['choices'][0].get('logprobs') or {}).get('content') or [{}])[0])
+                need = ({str(d) for d in range(1, 6)} if questions[0][1] == 'rate' else {'Yes', 'No', 'yes', 'no'})
+                if not any(k in pmap for k in need):
+                    resp = self._chat(content, grammar=grammar, max_tokens=1, logprobs=True, top_logprobs=10)
+            else:
+                resp = self._chat(content, grammar=grammar, max_tokens=max_toks, logprobs=True, top_logprobs=10)
+            return _parse_compact_ask_logprobs(resp, questions)
+
+        return self._run_pipelined(paths, _one, progress=True)
+
+    def pick_burst(self, paths, perm_avg=True):
+        k = len(paths)
+        if k <= 1:
+            return 0, [1.0] * k
+        with ThreadPoolExecutor(min(k, 4)) as ex:
+            urls = list(ex.map(_img_data_url, paths))
+
+        def _score(us):
+            content = []
+            for idx, u in enumerate(us, 1):
+                content.append({'type': 'text', 'text': f'Image {idx}:'})
+                content.append({'type': 'image_url', 'image_url': {'url': u}})
+            content.append({'type': 'text', 'text': (
+                f'These {k} photos are from the same burst. Which frame (1 to {k}) is the sharpest, '
+                f'best-exposed keeper with the best expression? Answer with a single digit.')})
+            resp = self._chat(content, grammar=None, max_tokens=1, logprobs=True, top_logprobs=20)
+            pmap = _extract_top_probs(((resp['choices'][0].get('logprobs') or {}).get('content') or [{}])[0])
+            if not any(str(d) in pmap for d in range(1, k + 1)):
+                resp = self._chat(content, grammar=f'root ::= [1-{k}]', max_tokens=1, logprobs=True, top_logprobs=10)
+            return _parse_choice_logprobs(resp, k)
+
+        p = _score(urls)
+        if perm_avg:
+            p = 0.5 * (p + _score(urls[::-1])[::-1])
+        return int(np.argmax(p)), [float(v) for v in p]
+
+    def captions(self, paths):
+        def _one(url):
+            resp = self._chat([{'type': 'image_url', 'image_url': {'url': url}},
+                               {'type': 'text', 'text': CAPTION_Q}],
+                              grammar=None, max_tokens=64, logprobs=False)
+            return parse_caption(resp['choices'][0]['message'].get('content', ''))
+
+        return self._run_pipelined(paths, _one, progress=False)
+
+
+def open_vlm(backend='auto'):
+    """Open the active VLM backend (Qwen3.5-9B GGUF via llama-server when available, else PyTorch NF4)."""
+    spec = resolve_vlm_spec(backend)
+    if spec[0] == 'gguf':
+        return GgufVlm(spec[1], spec[2], spec[3])
+    return Vlm(spec[1])
+
 
 def parse_caption(text):
     cap, _, kw = text.partition('Keywords:')
@@ -1615,10 +1968,10 @@ def upright(path, side):
     return im
 
 
-def vlm_key():
+def vlm_key(vlm_spec=None):
     """What the stored VLM answers and captions depend on: a re-run reuses them only if this matches."""
     import hashlib
-    spec = repr((VLM, VLM_SIDE, RATE_Q, CAPTION_Q, [(n, q) for n, q, _, _ in PROBES]))
+    spec = repr((vlm_id_str(vlm_spec), VLM_SIDE, RATE_Q, CAPTION_Q, [(n, q) for n, q, _, _ in PROBES]))
     return hashlib.sha1(spec.encode()).hexdigest()[:12]
 
 
@@ -1708,7 +2061,7 @@ def vlm_tiebreak_bursts(vlm, order, picks, burst_ties=False, max_bursts=40):
         winner.setdefault('parts', {})['burst'] = round(probs[win_i], 2)
         if winner is not hero:
             hero.setdefault('parts', {})['burst'] = round(probs[0], 2)
-        min_p = 0.60 if len(frames) == 2 else 0.55
+        min_p = 0.65 if len(frames) == 2 else 0.55
         if win_i != 0 and probs[win_i] >= min_p and (probs[win_i] - probs[0]) >= 0.15:
             rank = hero['rank']
             if winner in g:
@@ -2671,6 +3024,10 @@ def main():
                    help='how many photos the VLM judges (~0.25s each): scene heroes + close-call burst alternates; '
                         'the rest still compete, on score alone')
     p.add_argument('--no-vlm', action='store_true', help='skip the VLM stages (fast, no captions)')
+    p.add_argument('--no-captions', action='store_true', help='skip VLM caption generation for picks (faster)')
+    p.add_argument('--vlm-backend', choices=('auto', 'gguf', 'gguf-fast', 'hf'), default='auto',
+                   help='local VLM backend: auto (Qwen3.5-9B GGUF via llama-server if present, else PyTorch NF4), '
+                        'gguf (Qwen3.5-9B), gguf-fast (Qwen3.5-4B, 7GB VRAM), or hf (Qwen3-VL-8B NF4)')
     p.add_argument('--no-cache', action='store_true',
                    help='ignore/skip <out>/picker_cache.npz (cache lives only inside the output folder)')
     p.add_argument('--tag-originals', action=argparse.BooleanOptionalAction, default=True,
@@ -2732,10 +3089,12 @@ def main():
     adopt(bundle)  # learned weights and VLM questions, if the bundle has them
     if a.profile != 'default':
         W.update(PROFILES[a.profile])
+    vlm_spec = resolve_vlm_spec(a.vlm_backend)
+    cur_vlm_key = vlm_key(vlm_spec)
     prior, reuse = {}, False  # a re-run of this folder keeps your stars and rejects, and (reuse: the same
     with contextlib.suppress(OSError, ValueError, KeyError, TypeError):  # model and questions) the VLM's answers and captions
         old = load_state(out_dir)
-        prior, reuse = {p['path']: p for p in old['photos']}, old.get('vlm_key') == vlm_key()
+        prior, reuse = {p['path']: p for p in old['photos']}, old.get('vlm_key') == cur_vlm_key
     if os.path.isdir(out_dir) and os.listdir(out_dir) and not any(
             os.path.exists(os.path.join(out_dir, m)) for m in ('picker.json', FEATURE_CACHE)):
         sys.exit(f'{out_dir} already has files not made by picker; choose another --out.')
@@ -2774,64 +3133,70 @@ def main():
     log(f'{n_scenes} scenes, {len({r["event"] for r in ok})} outings')
     cands = candidates(order, a.vlm_images, alt_margin=1.5)
     vlm, use_vlm = None, not a.no_vlm and device() == 'cuda'
-    if use_vlm:
-        for r in cands:  # answers from the last run of this folder, if the model and questions match
-            if reuse and 'vlm' in prior.get(r['path'], {}):
-                r['vlm'] = prior[r['path']]['vlm']
-        ask = [r for r in cands if 'vlm' not in r]
-        if ask:
-            import torch
-            log(f'loading VLM {VLM}')
-            try:
-                vlm = Vlm()
-                log(f'VLM judging {len(ask)} candidates' + (f' ({len(cands) - len(ask)} answered last run)' if len(ask) < len(cands) else ''))
-                vlm_score(vlm, ask)
-            except torch.OutOfMemoryError:  # a smaller GPU, or another app holding it: rank without the VLM
-                vlm, use_vlm = None, False
-                for r in cands:
-                    r.pop('vlm', None)
-                torch.cuda.empty_cache()
-                log('the VLM ran out of GPU memory: ranking without it, and no captions '
-                    '(close other GPU apps and run again)')
-        else:
-            log(f'VLM: all {len(cands)} candidates answered last run')
-    if use_vlm:
-        vlm_combine(cands)
-    for r in ok:  # scenes past --vlm-images rank on score alone (vlm_total is centred, so 0 = typical)
-        r['final'] = r['score'] + r.get('vlm_total', 0.0)
-    # Rejected frames (review page, Lightroom) stay on the review page but can't be picked.
-    picks, tie_added, topk_val, n_heroes = select_and_tag(
-        order, len(paths), a.topk, diversity=a.diversity, burst_ties=a.burst_ties)
-    all_picks = picks + tie_added
-    if use_vlm and vlm is not None:
-        import torch
-        try:
-            swapped, checked = vlm_tiebreak_bursts(vlm, order, picks, burst_ties=a.burst_ties)
-            if checked:
-                log(f'VLM burst tie-breaker: checked {checked} close calls, swapped {swapped} heroes')
-                all_picks = sorted([r for g in order for r in g if kept(r)],
-                                   key=lambda r: (r.get('rank', 10**9), r.get('tie') or ''))
-        except torch.OutOfMemoryError:
-            torch.cuda.empty_cache()
-            log('the VLM ran out of GPU memory during burst tie-breaking: keeping single-frame picks')
-    log(f'{len(picks)} picks' + (f' (+{len(tie_added)} burst tie-break frames)' if tie_added else '')
-        + (f' (stopped short of {topk_val}: the rest were weak or repeats)'
-           if topk_val and len(picks) < min(topk_val, n_heroes) else ''))
-
-    if use_vlm:
-        for r in all_picks if reuse else []:  # last run's captions, including ones a Claude pass corrected
-            r.update({k: v for k, v in prior.get(r['path'], {}).items() if k in ('caption', 'keywords', 'written')})
-        need = [r for r in all_picks if not r.get('caption')]
-        if need:
-            log(f'captioning {len(need)} picks')
+    try:
+        if use_vlm:
+            for r in cands:  # answers from the last run of this folder, if the model and questions match
+                if reuse and 'vlm' in prior.get(r['path'], {}):
+                    r['vlm'] = prior[r['path']]['vlm']
+            ask = [r for r in cands if 'vlm' not in r]
+            if ask:
+                import torch
+                log(f'loading VLM {vlm_id_str(vlm_spec)}')
+                try:
+                    vlm = open_vlm(a.vlm_backend)
+                    log(f'VLM judging {len(ask)} candidates' + (f' ({len(cands) - len(ask)} answered last run)' if len(ask) < len(cands) else ''))
+                    vlm_score(vlm, ask)
+                except torch.OutOfMemoryError:  # a smaller GPU, or another app holding it: rank without the VLM
+                    if vlm is not None:
+                        vlm.close()
+                    vlm, use_vlm = None, False
+                    for r in cands:
+                        r.pop('vlm', None)
+                    torch.cuda.empty_cache()
+                    log('the VLM ran out of GPU memory: ranking without it, and no captions '
+                        '(close other GPU apps and run again)')
+            else:
+                log(f'VLM: all {len(cands)} candidates answered last run')
+        if use_vlm:
+            vlm_combine(cands)
+        for r in ok:  # scenes past --vlm-images rank on score alone (vlm_total is centred, so 0 = typical)
+            r['final'] = r['score'] + r.get('vlm_total', 0.0)
+        # Rejected frames (review page, Lightroom) stay on the review page but can't be picked.
+        picks, tie_added, topk_val, n_heroes = select_and_tag(
+            order, len(paths), a.topk, diversity=a.diversity, burst_ties=a.burst_ties)
+        all_picks = picks + tie_added
+        if use_vlm and vlm is not None:
             import torch
             try:
-                vlm = vlm or Vlm()
-                for r, (cap, kws) in zip(need, vlm.captions([r['path'] for r in need])):
-                    r['caption'], r['keywords'] = cap, kws
+                swapped, checked = vlm_tiebreak_bursts(vlm, order, picks, burst_ties=a.burst_ties)
+                if checked:
+                    log(f'VLM burst tie-breaker: checked {checked} close calls, swapped {swapped} heroes')
+                    all_picks = sorted([r for g in order for r in g if kept(r)],
+                                       key=lambda r: (r.get('rank', 10**9), r.get('tie') or ''))
             except torch.OutOfMemoryError:
-                log('the VLM ran out of GPU memory while captioning: these picks have no captions')
-        del vlm
+                torch.cuda.empty_cache()
+                log('the VLM ran out of GPU memory during burst tie-breaking: keeping single-frame picks')
+        log(f'{len(picks)} picks' + (f' (+{len(tie_added)} burst tie-break frames)' if tie_added else '')
+            + (f' (stopped short of {topk_val}: the rest were weak or repeats)'
+               if topk_val and len(picks) < min(topk_val, n_heroes) else ''))
+
+        if use_vlm and not a.no_captions:
+            for r in all_picks if reuse else []:  # last run's captions, including ones a Claude pass corrected
+                r.update({k: v for k, v in prior.get(r['path'], {}).items() if k in ('caption', 'keywords', 'written')})
+            need = [r for r in all_picks if not r.get('caption')]
+            if need:
+                log(f'captioning {len(need)} picks')
+                import torch
+                try:
+                    vlm = vlm or open_vlm(a.vlm_backend)
+                    for r, (cap, kws) in zip(need, vlm.captions([r['path'] for r in need])):
+                        r['caption'], r['keywords'] = cap, kws
+                except torch.OutOfMemoryError:
+                    log('the VLM ran out of GPU memory while captioning: these picks have no captions')
+    finally:
+        if vlm is not None:
+            vlm.close()
+            vlm = None
 
     os.makedirs(out_dir, exist_ok=True)
     clear_output(out_dir)
@@ -2840,7 +3205,7 @@ def main():
         r['flags'] = flags(r)
     state = dict(folder=folder, n_total=len(paths), n_scenes=n_scenes, watermark=a.watermark, size=a.size,
                  tag_originals=a.tag_originals, profile=a.profile, diversity=a.diversity, burst_ties=a.burst_ties,
-                 vlm_key=vlm_key() if use_vlm else None,
+                 vlm_key=cur_vlm_key if use_vlm else None,
                  photos=[public(r) for r in shown])
     mirror(out_dir, state, a.tag_originals)  # share copies, captions.txt, originals' captions
     save_state(out_dir, state)

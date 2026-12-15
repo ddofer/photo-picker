@@ -52,12 +52,19 @@ def main():
         rows = [r for r in P.embed_all(paths, keep=True, need_crop=False) if not r['junk']]
         lab = T.harvest(rows, stars)
         data.append((d, [r for r, _ in lab], np.array([v >= 3 for _, v in lab])))
-    vlm = P.Vlm(P.VLM)
+    import gc, torch
+    P.siglip.cache_clear(), P.fgaesq.cache_clear()
+    gc.collect()
+    torch.cuda.empty_cache()
     flat = [r for _, rows, _ in data for r in rows]
     names = list(PROMPTS)
-    t = time.time()
-    all_ans = vlm.ask([r['path'] for r in flat], [(PROMPTS[n], 'rate') for n in names])
-    P.log(f'{len(names)} prompts (shared KV cache): {time.time() - t:.0f}s')
+    vlm = P.open_vlm()
+    try:
+        t = time.time()
+        all_ans = vlm.ask([r['path'] for r in flat], [(PROMPTS[n], 'rate') for n in names])
+        P.log(f'{len(names)} prompts ({P.vlm_id_str()}): {time.time() - t:.0f}s')
+    finally:
+        vlm.close()
     scores = {n: [] for n in names}
     pos = 0
     for _, rows, _ in data:

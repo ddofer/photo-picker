@@ -11,7 +11,8 @@ runs on your own GPU: no uploads, no accounts. Your originals stay where they ar
 - **Best frame of each burst:** sharp eyes, eyes open, a face you can see.
 - **Drops the junk:** blur (but not bokeh or deliberate motion blur), pocket shots, blank frames.
 - **Ranks** with three aesthetic models, a burst specialist (FGAesQ), a local vision-language model
-  (Qwen3-VL-8B) answering yes/no questions, and optionally a taste model trained on your own stars.
+  (Qwen3.5-9B GGUF via `llama-server` when installed, or Qwen3-VL-8B NF4 fallback) answering yes/no
+  questions + multi-frame burst tie-breaking, and optionally a taste model trained on your own stars.
 - **Picks a varied set**, not 12 shots of one costume, and stops early instead of padding.
 - **Captions** the picks and gives you a review page for swapping frames and adding stars.
 - **Optional cloud second pass** from contact sheets (Claude Code, Gemini, Claude, or OpenAI), at about 90 tokens a photo.
@@ -96,6 +97,8 @@ whether you want the review page. On an RTX 4080 a 234-photo day then takes abou
 | `--burst-ties` | off | Also keep the runner-up (`007a_`, `007b_`) when two frames of a burst are too close to call. |
 | `--size PX` | full size | Long edge of the copies. `2160` is plenty for Instagram or a phone, and a tenth of the bytes. |
 | `--no-vlm` | | Much faster; no captions or yes/no questions. |
+| `--no-captions` | off | Keep VLM scoring and burst tie-breaking, skip caption generation for picks. |
+| `--vlm-backend MODE` | `auto` | Local VLM backend: `auto` (Qwen3.5-9B GGUF via `llama-server` if found, else PyTorch NF4), `gguf` (Qwen3.5-9B), `gguf-fast` (Qwen3.5-4B, ~7 GB VRAM), or `hf` (Qwen3-VL-8B NF4). |
 | `--review` | | Reopen a run's review page (with the same `--out`, if you used one). |
 | `--out DIR` | `<folder> (picker)` on the Desktop | Where the copies go (never inside the photo folder; finds the Windows Desktop from WSL too). |
 | `--watermark TEXT` | `$PICKER_WATERMARK`, else none | Signature in the bottom-right corner; `\n` for a second line. |

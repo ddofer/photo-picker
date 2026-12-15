@@ -470,6 +470,49 @@ class TestUpgrades(unittest.TestCase):
         self.assertEqual((at['tie'], ht['tie'], at['rank'], ht['rank']), ('a', 'b', 1, 1))
         self.assertTrue(at['pick'] and ht['pick'])
 
+    def test_gguf_vlm_helpers(self):
+        import math
+        qs = P.questions()
+        prompt, grammar, max_toks = P._build_compact_ask_grammar(qs)
+        self.assertIn('root ::= [1-5]', grammar)
+        self.assertEqual(grammar.count('(" Yes" | " No")'), len(P.PROBES))
+        self.assertGreaterEqual(max_toks, len(qs))
+        # Single-question grammar
+        _, g1, mt1 = P._build_compact_ask_grammar([(P.RATE_Q, 'rate')])
+        self.assertEqual((g1, mt1), ('root ::= [1-5]', 1))
+        # Logprob parsing (9 tokens: rating expected value + 8 P(Yes))
+        fake_lp = [{'token': '4', 'top_logprobs': [
+            {'token': '4', 'logprob': math.log(0.7)},
+            {'token': '5', 'logprob': math.log(0.3)},
+        ]}] + [{'token': ' Yes' if i % 2 == 0 else ' No', 'top_logprobs': [
+            {'token': ' Yes', 'logprob': math.log(0.8 if i % 2 == 0 else 0.2)},
+            {'token': ' No', 'logprob': math.log(0.2 if i % 2 == 0 else 0.8)},
+        ]} for i in range(len(P.PROBES))]
+        fake_resp = {'choices': [{'message': {'content': '4 Yes No'}, 'logprobs': {'content': fake_lp}}]}
+        vals = P._parse_compact_ask_logprobs(fake_resp, qs)
+        self.assertEqual(len(vals), len(qs))
+        self.assertAlmostEqual(vals[0], 4.3, places=5)
+        self.assertAlmostEqual(vals[1], 0.8, places=5)
+        self.assertAlmostEqual(vals[2], 0.2, places=5)
+        # Choice logprobs for pick_burst
+        c_resp = {'choices': [{'message': {'content': '2'}, 'logprobs': {'content': [{
+            'token': '2', 'top_logprobs': [
+                {'token': '2', 'logprob': math.log(0.75)},
+                {'token': '1', 'logprob': math.log(0.25)},
+            ]
+        }]}}]}
+        p = P._parse_choice_logprobs(c_resp, 2)
+        self.assertAlmostEqual(p[0], 0.25, places=5)
+        self.assertAlmostEqual(p[1], 0.75, places=5)
+        # vlm_key distinguishes GGUF vs HF backends; train_taste.answers_fit checks vlm_id
+        k_hf = P.vlm_key(('hf', P.VLM))
+        k_gguf = P.vlm_key(('gguf', *P.VLM_GGUF))
+        self.assertNotEqual(k_hf, k_gguf)
+        saved = dict(vlm_id='gguf:test', questions=T.QUESTIONS,
+                     answers={'a.jpg': {n: 0.5 for n in T.NAMES}})
+        self.assertTrue(T.answers_fit(saved, 'gguf:test'))
+        self.assertFalse(T.answers_fit(saved, 'other:model'))
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

@@ -211,9 +211,10 @@ def add_allure(rows):
 
 # ---------------------------------------------------------------- features
 
-def answers_fit(saved):
-    """Stored VLM answers cover every current question, asked in the same words (dropping or adding a
-    question elsewhere doesn't throw away hours of answers)."""
+def answers_fit(saved, vlm_id=None):
+    """Stored VLM answers cover every current question, asked in the same words and by the same VLM."""
+    if saved.get('vlm_id') != (vlm_id or P.vlm_id_str()):
+        return False
     names = list(next(iter(saved['answers'].values()), {}))
     asked = dict(zip(names, saved['questions']))
     return all(asked.get(n) == q for n, q in zip(NAMES, QUESTIONS))
@@ -292,35 +293,56 @@ def extract():
         P.log(f'[{i + 1}/{len(todo)}] {done}/{total} photos, ~{(total - done) / max(rate, 1e-9) / 60:.0f} min left')
 
 
-def vlm(per_event=160):
+def vlm(per_event=160, clean_only=True):
     """The rating and every question for up to `per_event` labelled photos of
-    each event, half liked: enough to learn how much each question is worth. Stored per event with the
-    questions they answer, so a changed question set re-asks instead of mixing answers; otherwise only
-    photos without answers are asked."""
+    each clean starred/rated event (the events tune() uses; set PICKER_TRAIN_ALL_VLM=1 for all groups),
+    half liked: enough to learn how much each question is worth. Stored per event with the VLM id and
+    questions they answer, so a changed model or question set re-asks instead of mixing answers."""
+    import gc, torch
+    if os.environ.get('PICKER_TRAIN_ALL_VLM'):
+        clean_only = False
     folders, stars, ratings, sources, liked, curated = library()
     P.siglip.cache_clear(), P.fgaesq.cache_clear()
-    import torch
+    gc.collect()
     torch.cuda.empty_cache()
-    v = P.Vlm()
+    vlm_id = P.vlm_id_str()
+    rated_dirs = {os.path.dirname(k) for k in ratings}
     jobs = []
     for g, ds in curated.items():
         rows = [r for d in ds for r in load_cache(d, default=[]) if not r['junk'] and os.path.exists(r['path'])]
+        for r in rows:
+            if os.path.normcase(os.path.dirname(r['path'])) in rated_dirs:
+                r['rating'] = ratings.get(os.path.normcase(r['path']))
         lab = harvest(rows, stars, sources)
-        pos, neg = [r for r, y in lab if y >= 3], [r for r, y in lab if y < 3]
+        if clean_only:
+            cpos = [r for r, y in lab if y >= 3 and (os.path.normcase(r['path']) in stars or (r.get('rating') or 0) >= 3)
+                    and not P.human_pick(r['path'])]
+            cneg = [r for r, y in lab if y < 3]
+            if len(cpos) < 5 or len(cneg) < 10:
+                continue
+            pos, neg = cpos, cneg
+        else:
+            pos, neg = [r for r, y in lab if y >= 3], [r for r, y in lab if y < 3]
         k = min(len(pos), per_event // 2)
         jobs.append((g, [r['path'] for r in spread(pos, k) + spread(neg, per_event - k)]))
     total, done, t0 = sum(len(p) for _, p in jobs), 0, time.time()
-    for i, (g, paths) in enumerate(jobs):
-        out = cache_file(g, 'vlm')
-        old = load_cache(g, 'vlm')
-        have = {p: {n: a[n] for n in NAMES} for p, a in old['answers'].items()} if old and answers_fit(old) else {}
-        ask = [p for p in paths if p not in have]
-        if ask:
-            have.update((p, dict(zip(NAMES, a))) for p, a in zip(ask, v.ask(ask, QUESTIONS)))
-            save(dict(questions=QUESTIONS, answers=have), out)
-        done += len(paths)
-        rate = done / max(time.time() - t0, 1)
-        P.log(f'[{i + 1}/{len(jobs)}] {done}/{total} photos, ~{(total - done) / max(rate, 1e-9) / 60:.0f} min left')
+    P.log(f'VLM ({vlm_id}): {len(jobs)} {"clean " if clean_only else ""}events, {total} photos')
+    v = P.open_vlm()
+    try:
+        for i, (g, paths) in enumerate(jobs):
+            out = cache_file(g, 'vlm')
+            old = load_cache(g, 'vlm')
+            have = ({p: {n: a[n] for n in NAMES} for p, a in old['answers'].items()}
+                    if old and answers_fit(old, vlm_id) else {})
+            ask = [p for p in paths if p not in have]
+            if ask:
+                have.update((p, dict(zip(NAMES, a))) for p, a in zip(ask, v.ask(ask, QUESTIONS)))
+                save(dict(vlm_id=vlm_id, questions=QUESTIONS, answers=have), out)
+            done += len(paths)
+            rate = done / max(time.time() - t0, 1)
+            P.log(f'[{i + 1}/{len(jobs)}] {done}/{total} photos, ~{(total - done) / max(rate, 1e-9) / 60:.0f} min left')
+    finally:
+        v.close()
 
 
 # ---------------------------------------------------------------- training

@@ -42,7 +42,7 @@ Code and install: [https://github.com/ddofer/photo-picker](https://github.com/dd
 version, with what worked and what didn't:
 [blog post](https://github.com/ddofer/photo-picker/blob/main/docs/blog-post.md).
 
-Image to attach: `docs/img/picks.jpg` (the top 15 picks of a con day, captioned). Also set it as the repo's
+Image to attach: `docs/img/picks.jpg` (15 ranked and captioned picks across travel, wildlife, and architecture). Also set it as the repo's
 social preview (GitHub: Settings → General → Social preview).
 
 ---

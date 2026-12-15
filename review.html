@@ -1,119 +1,279 @@
 <!doctype html>
+<html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Picker review</title>
+<title>photo-picker review</title>
 <style>
- :root{--bg:#101113;--card:#1a1c20;--fg:#e1e4e8;--dim:#8b949e;--hi:#fff;--acc:#f5b400;--ok:#3fb950;--bad:#e5484d;--ring:#4b8cf5;--tie:#c084fc}
+ :root{
+  --bg:#0f1115;--surf:#161920;--surf2:#1d212a;--line:#262b36;--line-hi:#3c4455;
+  --fg:#e6ebf2;--muted:#8f9aa8;--hi:#f8fafc;
+  --acc:#eab308;--acc-ink:#111318;--ring:#4b8cf5;--ok:#3fb950;--bad:#e5534b;--tie:#c084fc;
+ }
  *{box-sizing:border-box}
- body{margin:0;padding:14px 16px 40px;background:var(--bg);color:var(--fg);font:13px/1.45 system-ui,-apple-system,sans-serif}
- header{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;margin-bottom:10px}
- h1{font-size:16px;margin:0;color:var(--hi)} .dim{color:var(--dim)}
- .pill{font-size:11px;padding:2px 8px;border-radius:10px;background:#23262d;color:var(--dim)}
- .pill.sync{background:#2d2612;color:var(--acc)} .pill.ok{background:#152a1b;color:var(--ok)}
- .bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px;padding:8px 10px;background:var(--card);border-radius:8px;border:1px solid #262a31}
- .bar label{display:flex;align-items:center;gap:5px;color:var(--dim);font-size:12px}
- .bar input[type=text],.bar select{background:#121418;color:var(--fg);border:1px solid #333842;border-radius:5px;padding:3px 6px;font-size:12px}
- .bar input[type=range]{accent-color:var(--ring);width:100px}
- button{background:#242830;color:var(--fg);border:1px solid #353b45;border-radius:6px;padding:3px 10px;font-size:12px;cursor:pointer}
- button:hover{border-color:#586070;color:#fff}
- button:disabled{opacity:.4;cursor:default}
+ body{margin:0;padding:0 0 48px;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
+ button,input,select{font:inherit;color:inherit}
+ button:focus-visible,input:focus-visible,select:focus-visible,.c:focus-visible{outline:2px solid var(--ring);outline-offset:2px}
+ .num{font-variant-numeric:tabular-nums}
+ .muted{color:var(--muted)}
+
+ /* Sticky single-row top header */
+ .top{position:sticky;top:0;z-index:30;background:rgba(15,17,21,.94);backdrop-filter:blur(8px);border-bottom:1px solid var(--line);padding:10px 18px;display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center}
+ .top h1{font-size:16px;font-weight:600;margin:0;color:var(--hi);letter-spacing:-.01em}
+ .stat{font-size:13px;color:var(--muted)}
+ .sync{font-size:12px;color:var(--muted);padding:2px 0}
+ .sync.saving{background:#2d2511;color:var(--acc);padding:2px 8px;border-radius:10px}
+ .sync.err{background:#3a1919;color:#ff9b9e;padding:2px 8px;border-radius:10px}
+ .top-actions{margin-left:auto;display:flex;gap:6px;align-items:center;flex-wrap:wrap;position:relative}
+
+ button{background:var(--surf2);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:5px 10px;font-size:13px;line-height:1.25;cursor:pointer;transition:border-color .12s,background .12s,color .12s}
+ button:hover:not(:disabled){border-color:var(--line-hi);color:var(--hi)}
+ button:disabled{opacity:.38;cursor:default}
  button.on{background:var(--ring);border-color:var(--ring);color:#fff}
- button.primary{background:var(--acc);border-color:var(--acc);color:#111;font-weight:600}
- .chips{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px}
- .chips button{border-radius:12px;padding:2px 10px}
- h2{font-size:13px;color:var(--dim);font-weight:600;margin:20px 0 8px;display:flex;align-items:center;gap:8px}
+ button.primary{background:var(--acc);border-color:var(--acc);color:var(--acc-ink);font-weight:600}
+ button.primary:hover:not(:disabled){background:#f5c224;border-color:#f5c224;color:var(--acc-ink)}
+ button.ghost{background:transparent;border-color:transparent;color:var(--muted)}
+ button.ghost:hover:not(:disabled){background:var(--surf2);border-color:var(--line);color:var(--hi)}
+
+ /* Compact filter strip + collapsible drawers */
+ .wrap{max-width:1920px;margin:0 auto;padding:12px 18px 0}
+ .controls{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;margin-bottom:10px}
+ .seg{display:inline-flex;gap:4px;flex-wrap:wrap}
+ .seg button{background:transparent;border-color:transparent;color:var(--muted);padding:4px 9px;border-radius:6px}
+ .seg button:hover{background:var(--surf);color:var(--hi)}
+ .seg button.on{background:var(--surf2);border-color:var(--line-hi);color:var(--hi)}
+ .controls-right{margin-left:auto;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+ select,input[type=text],input[type=number]{background:var(--surf);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 8px;font-size:13px}
+ input[type=range]{accent-color:var(--ring);width:110px;vertical-align:middle}
+ .chips{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:12px}
+ .chips button{border-radius:14px;padding:3px 10px;font-size:12px;background:var(--surf);color:var(--muted)}
+ .chips button.on{background:var(--surf2);border-color:var(--ring);color:var(--hi)}
+
+ .drawer{display:none;flex-wrap:wrap;gap:10px 16px;align-items:center;margin-bottom:12px;padding:10px 14px;background:var(--surf);border:1px solid var(--line);border-radius:8px}
+ .drawer.on{display:flex}
+ .drawer label{display:flex;align-items:center;gap:6px;font-size:13px;color:var(--muted)}
+
+ /* Inline Export popover (replaces browser prompt dialogs) */
+ .pop{position:absolute;top:calc(100% + 6px);right:0;width:270px;background:var(--surf);border:1px solid var(--line-hi);border-radius:8px;padding:12px;box-shadow:0 12px 32px rgba(0,0,0,.55);display:none;z-index:45}
+ .pop.on{display:block}
+ .pop h3{margin:0 0 8px;font-size:13px;font-weight:600;color:var(--hi)}
+ .pop-presets{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:10px}
+ .pop-presets button{font-size:12px;padding:5px 6px}
+ .pop-row{display:flex;gap:8px;margin-bottom:8px}
+ .pop-row label{flex:1;display:flex;flex-direction:column;gap:3px;font-size:12px;color:var(--muted)}
+ .pop-row input{width:100%}
+
+ /* Section headings & photo grid */
+ .sec-h{font-size:13px;font-weight:600;color:var(--muted);margin:18px 0 10px;display:flex;align-items:center;gap:8px}
  .g{display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:14px}
- .c{background:var(--card);border-radius:8px;padding:7px;outline:2px solid transparent;cursor:pointer;position:relative;transition:outline-color .1s}
- .c.f{outline-color:var(--ring)} .c.rej{opacity:.35}
- .c.prev-add{outline-color:var(--ok)} .c.prev-drop{outline-color:var(--bad);opacity:.65}
- .c>img{width:100%;aspect-ratio:3/2;object-fit:contain;background:#000;border-radius:5px;display:block}
- .alts{display:flex;gap:4px;margin-top:5px;overflow-x:auto;padding-bottom:2px}
- .alts img{height:46px;border-radius:3px;opacity:.55;border:2px solid transparent;flex:0 0 auto}
- .alts img.hero{opacity:1;border-color:var(--acc)} .alts img.kept{opacity:.95;border-color:var(--tie)}
- .alts img.view{box-shadow:0 0 0 1px var(--ring)}
- .meta{padding:5px 2px 0} .cap{color:var(--hi);margin-top:2px}
- .stars{color:var(--acc);letter-spacing:1px}
- .flag{display:inline-block;background:#3a1d1f;color:#ff9b9e;border-radius:4px;padding:0 5px;margin:2px 4px 0 0;font-size:11px}
- .tag{display:inline-block;background:#262930;border-radius:4px;padding:0 5px;margin:2px 4px 0 0;font-size:11px;color:var(--dim)}
- .tag.cc{background:#2d1f3a;color:var(--tie)} .tag.kept{background:#2f2814;color:var(--acc)}
- .parts{font-size:11px;color:var(--dim);margin-top:3px;display:flex;flex-wrap:wrap;gap:4px}
- .parts span{background:#14161a;padding:1px 5px;border-radius:4px}
+ .empty{padding:36px 16px;text-align:center;color:var(--muted);border:1px dashed var(--line);border-radius:8px}
+ .empty button{margin-top:10px}
+
+ /* Quiet darkroom photo card with 1-click hover/focus actions */
+ .c{background:var(--surf);border:1px solid var(--line);border-radius:8px;padding:6px;cursor:pointer;position:relative;transition:border-color .12s,box-shadow .12s,opacity .12s}
+ .c:hover{border-color:var(--line-hi)}
+ .c.f{border-color:var(--ring);box-shadow:0 0 0 1px var(--ring)}
+ .c.rej{opacity:.36}
+ .c.prev-add{border-color:var(--ok);box-shadow:0 0 0 1px var(--ok)}
+ .c.prev-drop{border-color:var(--bad);opacity:.62}
+ .thumb-wrap{position:relative;border-radius:5px;overflow:hidden;background:#0a0b0e}
+ .thumb-wrap>img{width:100%;aspect-ratio:3/2;object-fit:contain;display:block}
+
+ /* 1-click hover / active-card quick action bar */
+ .qa{position:absolute;inset:auto 6px 6px 6px;display:flex;gap:4px;align-items:center;padding:4px 5px;border-radius:6px;background:rgba(12,14,18,.84);backdrop-filter:blur(4px);opacity:0;pointer-events:none;transition:opacity .12s}
+ .c:hover .qa,.c.f .qa,.c:focus-within .qa{opacity:1;pointer-events:auto}
+ .qa button{padding:3px 7px;font-size:12px;background:rgba(30,34,43,.9);border-color:rgba(255,255,255,.12)}
+ .qa button.starred{color:var(--acc);border-color:rgba(234,179,8,.5)}
+ .qa button.kept-on{color:var(--ok);border-color:rgba(63,185,80,.45)}
+ .qa button.rej-btn{margin-left:auto;color:var(--muted)}
+ .qa button.rej-btn:hover,.qa button.rej-btn.is-rej{color:#ff8f8a;border-color:rgba(229,83,75,.55)}
+
+ /* Burst filmstrip */
+ .alts{display:flex;gap:4px;margin-top:6px;overflow-x:auto;padding-bottom:2px}
+ .alts img{height:44px;border-radius:3px;opacity:.55;border:2px solid transparent;flex:0 0 auto;transition:opacity .1s}
+ .alts img:hover{opacity:.9}
+ .alts img.hero{opacity:1;border-color:var(--acc)}
+ .alts img.kept{opacity:.95;border-color:var(--tie)}
+ .alts img.view{box-shadow:0 0 0 1px var(--ring);opacity:1}
+
+ /* Clean card metadata (zero pill soup) */
+ .meta{padding:7px 2px 2px}
+ .row1{display:flex;align-items:center;gap:6px;min-height:20px;flex-wrap:wrap}
+ .rank{font-weight:600;color:var(--hi);font-variant-numeric:tabular-nums;font-size:13px}
+ .fname{font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:165px}
+ .stars{color:var(--acc);letter-spacing:1px;font-size:13px}
+ .badge{display:inline-block;border-radius:4px;padding:1px 6px;font-size:11px;line-height:1.35}
+ .badge.flag{background:#381c1e;color:#ff9b9e}
+ .badge.cc{background:#2a1d38;color:var(--tie)}
+ .badge.kept{background:#2b2412;color:var(--acc)}
+ .cap{color:var(--fg);font-size:13px;margin-top:3px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+ .details{margin-top:5px;padding-top:5px;border-top:1px solid var(--line);font-size:12px;color:var(--muted)}
+ .parts{display:flex;flex-wrap:wrap;gap:4px;margin-top:4px;font-size:11px}
+ .parts span{background:var(--bg);padding:1px 5px;border-radius:4px;font-variant-numeric:tabular-nums}
  .parts .pos{color:#7ee787} .parts .neg{color:#ffa198}
- .modal{position:fixed;inset:0;background:rgba(8,9,11,.96);display:none;flex-direction:column;align-items:center;justify-content:center;padding:12px;z-index:50}
+
+ /* Lightbox & 2-Up Compare modals */
+ .modal{position:fixed;inset:0;background:rgba(8,10,13,.96);display:none;flex-direction:column;align-items:center;justify-content:center;padding:14px;z-index:60}
  .modal.on{display:flex}
- .stage{position:relative;overflow:hidden;display:flex;align-items:center;justify-content:center;max-width:100%;max-height:calc(100vh - 125px)}
- .stage img{max-width:100%;max-height:calc(100vh - 125px);object-fit:contain;transition:transform .12s ease-out;transform-origin:50% 50%;user-select:none}
- .cmp{display:grid;grid-template-columns:1fr 1fr;gap:12px;width:100%;max-width:1680px;height:calc(100vh - 120px)}
- .pane{background:#14161a;border:2px solid #262a31;border-radius:8px;padding:8px;display:flex;flex-direction:column;min-height:0;cursor:pointer}
+ .stage-wrap{position:relative;display:flex;align-items:center;justify-content:center;width:100%;flex:1;min-height:0}
+ .stage{position:relative;overflow:hidden;display:flex;align-items:center;justify-content:center;max-width:100%;max-height:100%;border-radius:6px}
+ .stage img{max-width:100%;max-height:calc(100vh - 155px);object-fit:contain;transition:transform .12s ease-out;transform-origin:50% 50%;user-select:none;cursor:zoom-in}
+ .stage img.zoomed{cursor:zoom-out}
+ .nav-btn{position:absolute;top:50%;transform:translateY(-50%);width:40px;height:56px;font-size:24px;background:rgba(20,23,30,.75);border:1px solid var(--line);border-radius:8px;color:var(--fg);z-index:5}
+ .nav-btn.prev{left:6px} .nav-btn.next{right:6px}
+ .lb-info{max-width:960px;text-align:center;margin-top:8px}
+ .lb-info .cap{-webkit-line-clamp:3}
+ .toolbar{display:flex;gap:6px;align-items:center;margin-top:10px;flex-wrap:wrap;justify-content:center}
+ .star-bar{display:inline-flex;gap:2px;background:var(--surf2);border:1px solid var(--line);border-radius:6px;padding:2px 6px}
+ .star-bar button{border:none;background:transparent;padding:2px 3px;font-size:16px;line-height:1;color:#4a5262}
+ .star-bar button.lit,.star-bar button:hover{color:var(--acc)}
+
+ .cmp{display:grid;grid-template-columns:1fr 1fr;gap:12px;width:100%;max-width:1720px;flex:1;min-height:0}
+ .pane{background:var(--surf);border:2px solid var(--line);border-radius:8px;padding:8px;display:flex;flex-direction:column;min-height:0;cursor:pointer}
  .pane.sel{border-color:var(--ring)}
  .pane .stage{flex:1;max-height:none;width:100%}
  .pane .stage img{max-height:100%;max-width:100%}
- .pane .meta{padding-top:6px;text-align:center}
- .toolbar{display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap;justify-content:center}
- kbd{background:#22252b;border:1px solid #383e48;border-radius:3px;padding:0 4px;font-size:11px;color:#cdd4de}
- #toast{position:fixed;bottom:14px;right:14px;background:#22262e;border:1px solid #444b57;color:#fff;padding:8px 12px;border-radius:6px;display:none;z-index:80}
- #toast.err{background:var(--bad);border-color:var(--bad)}
+ .pane-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:8px;flex-wrap:wrap}
+ .pane-meta{font-size:12px;color:var(--muted);text-align:left;min-width:0;flex:1}
+
+ /* Shortcuts sheet */
+ .sheet{background:var(--surf);border:1px solid var(--line-hi);border-radius:10px;padding:18px 22px;max-width:520px;width:100%}
+ .sheet h3{margin:0 0 12px;font-size:15px;color:var(--hi)}
+ .sheet-grid{display:grid;grid-template-columns:auto 1fr;gap:6px 16px;font-size:13px}
+ kbd{background:var(--surf2);border:1px solid var(--line-hi);border-radius:4px;padding:1px 6px;font-size:12px;color:var(--hi);font-family:ui-monospace,Consolas,monospace}
+
+ #toast{position:fixed;bottom:16px;right:16px;background:var(--surf2);border:1px solid var(--line-hi);color:var(--hi);padding:9px 14px;border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.45);display:none;z-index:80;font-size:13px}
+ #toast.err{background:#471b1a;border-color:var(--bad)}
+ @media (max-width:720px){
+  .cmp{grid-template-columns:1fr}
+  .nav-btn{display:none}
+ }
 </style>
-<header>
- <h1 id="title">Picker</h1>
- <span class="dim" id="sub"></span>
- <span id="sync" class="pill ok">Saved</span>
- <span class="dim" style="margin-left:auto">
-  <kbd>←→</kbd> scene <kbd>↑↓</kbd> burst <kbd>C</kbd> 2-up <kbd>Z</kbd> eye loupe
-  <kbd>H</kbd> hero <kbd>K</kbd> keep/multi <kbd>1-5</kbd> stars <kbd>X</kbd> reject
-  <kbd>I</kbd> breakdown <kbd>Ctrl+Z</kbd> undo <kbd>Space</kbd> full
- </span>
+
+<header class="top">
+ <h1 id="title" class="num">Picker</h1>
+ <span class="stat num" id="sub"></span>
+ <span id="sync" class="sync">Saved</span>
+ <div class="top-actions">
+  <button id="btnTune" style="display:none" title="Preview pick count and variety without re-running GPU">Tune picks</button>
+  <button id="btnParts" title="Show score breakdown and extra stats (I)">Details</button>
+  <button id="btnUndo" title="Undo last edit (Ctrl+Z)">Undo</button>
+  <button id="btnExport" title="Export resized top-N copies">Export…</button>
+  <button id="btnHelp" class="ghost" title="Keyboard shortcuts (?)">?</button>
+  <div id="exportPop" class="pop" role="dialog" aria-label="Export subset">
+   <h3>Export resized copies</h3>
+   <div class="pop-presets">
+    <button data-ex="25,2160">Top 25 · 2160px</button>
+    <button data-ex="50,2160">Top 50 · 2160px</button>
+    <button data-ex="all,2160">All picks · 2160px</button>
+    <button data-ex="25,0">Top 25 · Full</button>
+   </div>
+   <div class="pop-row">
+    <label>Count <input id="exCount" type="number" min="1" value="25"></label>
+    <label>Long edge px (0 = full) <input id="exSize" type="number" min="0" step="120" value="2160"></label>
+   </div>
+   <button id="exGo" class="primary" style="width:100%">Export</button>
+  </div>
+ </div>
 </header>
 
-<div class="bar">
- <div style="display:flex;gap:4px;flex-wrap:wrap" id="views"></div>
- <label style="margin-left:auto">Sort:
-  <select id="sortMode">
-   <option value="rank">Rank / Score</option>
-   <option value="time">Chronological</option>
-   <option value="burst">Burst size</option>
-  </select>
- </label>
- <button id="btnParts" title="Toggle score breakdown (I)">Breakdown</button>
- <button id="btnUndo" title="Undo last edit (Ctrl+Z)">Undo</button>
- <button id="btnSub" title="Export a resized top-N subset for Instagram/sharing">Export Top N…</button>
-</div>
+<main class="wrap">
+ <div class="drawer" id="reselectBar">
+  <label>Target picks or % <input id="rsTopk" type="text" size="6" placeholder="50 or 25%"></label>
+  <label>Variety <input id="rsDiv" type="range" min="0.4" max="2.0" step="0.1" value="1.0"><span id="rsDivVal" class="num">1.0</span></label>
+  <label><input id="rsTies" type="checkbox"> Keep close burst ties</label>
+  <span class="muted num" id="rsInfo"></span>
+  <div style="margin-left:auto;display:flex;gap:6px">
+   <button id="rsReset" style="display:none">Clear preview</button>
+   <button id="rsApply" class="primary" style="display:none">Apply selection</button>
+  </div>
+ </div>
 
-<div class="bar" id="reselectBar" style="display:none">
- <strong style="font-size:12px;color:var(--hi)">Live Re-select</strong>
- <label>Top K / %: <input id="rsTopk" type="text" value="" size="5" placeholder="e.g. 50 or 25%"></label>
- <label>Diversity: <input id="rsDiv" type="range" min="0.4" max="2.0" step="0.1" value="1.0"><span id="rsDivVal">1.0</span></label>
- <label><input id="rsTies" type="checkbox"> Burst ties</label>
- <span class="dim" id="rsInfo"></span>
- <button id="rsApply" class="primary" style="display:none">Apply</button>
- <button id="rsReset" style="display:none">Cancel</button>
-</div>
+ <div class="controls">
+  <div class="seg" id="views"></div>
+  <div class="controls-right">
+   <label class="muted" style="font-size:13px">Sort
+    <select id="sortMode">
+     <option value="rank">Best first</option>
+     <option value="time">Chronological</option>
+     <option value="burst">Largest burst</option>
+    </select>
+   </label>
+  </div>
+ </div>
+ <div class="chips" id="chips"></div>
 
-<div class="chips" id="chips"></div>
-<h2>Picks <span class="dim" id="pickCount"></span></h2><div class="g" id="picks"></div>
-<h2>Near misses <span class="dim">(H promotes · K keeps)</span></h2><div class="g" id="misses"></div>
+ <div class="sec-h">Picks <span class="muted num" id="pickCount"></span></div>
+ <div class="g" id="picks"></div>
+ <div class="sec-h" id="missesHead">Near misses <span class="muted">click Keep to add or press H to set pick</span></div>
+ <div class="g" id="misses"></div>
+</main>
 
-<div id="lb" class="modal">
- <div class="stage"><img id="lbimg"></div>
- <div class="meta" id="lbmeta" style="max-width:960px;text-align:center"></div>
+<div id="lb" class="modal" role="dialog" aria-label="Full photo view">
+ <div class="stage-wrap">
+  <button class="nav-btn prev" id="lbPrev" aria-label="Previous scene">‹</button>
+  <div class="stage"><img id="lbimg" alt=""></div>
+  <button class="nav-btn next" id="lbNext" aria-label="Next scene">›</button>
+ </div>
+ <div class="lb-info" id="lbmeta"></div>
  <div class="toolbar">
-  <button id="lbLoupe">Eye Loupe (Z)</button>
-  <button id="lbCmp">2-Up Burst Compare (C)</button>
-  <button id="lbHero">Make Hero (H)</button>
-  <button id="lbKeep">Toggle Keep (K)</button>
-  <button id="lbClose">Close (Esc)</button>
+  <div class="star-bar" id="lbStars" aria-label="Star rating"></div>
+  <button id="lbHero" title="Set this frame as the scene's pick (H)">Set pick (H)</button>
+  <button id="lbKeep" title="Keep or drop this frame (K)">Keep (K)</button>
+  <button id="lbRej" title="Reject frame (X)">Reject (X)</button>
+  <button id="lbCmp" title="Compare burst side by side (C)">Compare (C)</button>
+  <button id="lbLoupe" title="2.8x eye zoom (Z)">Zoom (Z)</button>
+  <button id="lbAuto" title="Jump to next scene after rating, rejecting, or choosing a pick (A)">Auto-next (A)</button>
+  <button id="lbClose" class="ghost">Close (Esc)</button>
  </div>
 </div>
 
-<div id="cmpModal" class="modal">
+<div id="cmpModal" class="modal" role="dialog" aria-label="Side by side burst comparison">
  <div class="cmp">
-  <div class="pane" id="cmpL"><div class="stage"><img id="cmpImgL"></div><div class="meta" id="cmpMetaL"></div></div>
-  <div class="pane" id="cmpR"><div class="stage"><img id="cmpImgR"></div><div class="meta" id="cmpMetaR"></div></div>
+  <div class="pane" id="cmpL">
+   <div class="stage"><img id="cmpImgL" alt=""></div>
+   <div class="pane-foot">
+    <div class="pane-meta" id="cmpMetaL"></div>
+    <button id="cmpPickL" class="primary">Pick left</button>
+   </div>
+  </div>
+  <div class="pane" id="cmpR">
+   <div class="stage"><img id="cmpImgR" alt=""></div>
+   <div class="pane-foot">
+    <div class="pane-meta" id="cmpMetaR"></div>
+    <div style="display:flex;gap:5px">
+     <button id="cmpNextR" title="Next frame in burst (↓)">Next frame ↓</button>
+     <button id="cmpPickR" class="primary">Pick right</button>
+    </div>
+   </div>
+  </div>
  </div>
  <div class="toolbar">
-  <span class="dim">Click a side or press <kbd>↑↓</kbd> to cycle right frame · <kbd>Z</kbd> synced eye loupe · <kbd>H</kbd> hero · <kbd>K</kbd> keep both · <kbd>Esc</kbd> close</span>
-  <button id="cmpLoupe">Synced Eye Loupe (Z)</button>
-  <button id="cmpClose">Close (Esc)</button>
+  <button id="cmpBoth" title="Keep both frames (K)">Keep both (K)</button>
+  <button id="cmpLoupe" title="Synced 2.8x eye zoom (Z)">Synced zoom (Z)</button>
+  <button id="cmpAuto" title="Jump to next scene after choosing (A)">Auto-next (A)</button>
+  <button id="cmpClose" class="ghost">Close (Esc)</button>
+ </div>
+</div>
+
+<div id="helpModal" class="modal" role="dialog" aria-label="Keyboard shortcuts">
+ <div class="sheet">
+  <h3>Keyboard shortcuts</h3>
+  <div class="sheet-grid">
+   <kbd>← →</kbd><span>Previous / next scene</span>
+   <kbd>↑ ↓</kbd><span>Other frames in this burst</span>
+   <kbd>Space</kbd><span>Full-size view (click photo to zoom)</span>
+   <kbd>C</kbd><span>Side-by-side burst compare</span>
+   <kbd>Z</kbd><span>2.8× eye zoom (synced in Compare)</span>
+   <kbd>H</kbd><span>Set this frame as the scene's pick</span>
+   <kbd>K</kbd><span>Keep or drop frame (allows 2+ per burst)</span>
+   <kbd>1–5, 0</kbd><span>Set stars / clear rating</span>
+   <kbd>X</kbd><span>Reject (removes from output folder)</span>
+   <kbd>A</kbd><span>Toggle auto-advance to next scene</span>
+   <kbd>I</kbd><span>Toggle score breakdown and details</span>
+   <kbd>Ctrl+Z / U</kbd><span>Undo last edit</span>
+   <kbd>?</kbd><span>Show or hide this list</span>
+  </div>
+  <div style="text-align:right;margin-top:14px"><button id="helpClose">Close</button></div>
  </div>
 </div>
 
@@ -121,7 +281,7 @@
 <script>
 let S, sceneMap = new Map(), genre = 'all', view = 'all', sortMode = 'rank', showParts = false;
 let cards = [], cur = 0, curScene = null, alt = {}, undoStack = [];
-let loupe = false, loupePt = null, cmpSide = 1;
+let loupe = false, loupePt = null, cmpSide = 1, autoAdvance = false;
 let previewSet = null, previewTimer = null, previewSeq = 0, rsInitialized = false, reselecting = false;
 let postChain = Promise.resolve(), inFlight = 0, statusTimer = null;
 
@@ -129,6 +289,9 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const isRej = p => p.stars === -1 || p.rating === -1;
 const isKept = p => !!p.pick && !isRej(p);
+const photoStars = p => p.stars ?? p.rating ?? 0;
+const fname = p => p.path.split(/[\\/]/).pop();
+
 function rebuildSceneIndex() {
   sceneMap = new Map();
   S.photos.forEach((p, i) => {
@@ -140,17 +303,19 @@ function rebuildSceneIndex() {
 }
 const frames = sc => [...(sceneMap.get(sc) || [])]
   .sort((a, b) => (isKept(b) - isKept(a)) || ((a.tie || 'z').localeCompare(b.tie || 'z')) || (b.final - a.final));
-const stars = n => n > 0 ? '★'.repeat(n) + '☆'.repeat(5 - n) : n === -1 ? '<span class="flag">rejected</span>' : '';
+const starGlyphs = n => n > 0 ? '★'.repeat(n) : n === -1 ? '<span class="badge flag">rejected</span>' : '';
 
 function toast(msg, err=false) {
   const t = $('toast'); t.textContent = msg; t.className = err ? 'err' : '';
-  t.style.display = 'block'; clearTimeout(t._tm); t._tm = setTimeout(() => t.style.display = 'none', 3200);
+  t.style.display = 'block'; clearTimeout(t._tm); t._tm = setTimeout(() => t.style.display = 'none', 3000);
 }
 
-function setSync(syncing) {
+function setSync(state) {
   const el = $('sync');
+  if (state === 'err') { el.textContent = 'Not saved'; el.className = 'sync err'; return; }
+  const syncing = state === true;
   el.textContent = syncing ? 'Saving…' : 'Saved';
-  el.className = 'pill ' + (syncing ? 'sync' : 'ok');
+  el.className = syncing ? 'sync saving' : 'sync';
   if (!syncing && statusTimer) { clearInterval(statusTimer); statusTimer = null; }
   if (syncing && !statusTimer) {
     statusTimer = setInterval(async () => {
@@ -162,29 +327,41 @@ function setSync(syncing) {
   }
 }
 
-function partsHtml(p) {
-  if (!showParts || !p.parts) return '';
-  const items = Object.entries(p.parts).sort((a, b) => Math.abs(b[1]) - Math.abs(a[1])).slice(0, 7)
-    .map(([k, v]) => `<span class="${v >= 0 ? 'pos' : 'neg'}">${esc(k)} ${v >= 0 ? '+' : ''}${v.toFixed(1)}</span>`).join('');
-  return items ? `<div class="parts">${items}</div>` : '';
+function detailsHtml(p) {
+  if (!showParts) return '';
+  const bits = [
+    p.genre,
+    p.n_scene > 1 ? `${p.n_scene} frames` : '',
+    p.n_main >= 3 ? `${p.n_main} faces` : '',
+    p.taste != null ? `taste top ${Math.max(1, Math.round(p.taste))}%` : '',
+    `score ${(p.final ?? 0).toFixed(1)}`
+  ].filter(Boolean).map(esc).join(' · ');
+  const parts = p.parts ? Object.entries(p.parts).sort((a, b) => Math.abs(b[1]) - Math.abs(a[1])).slice(0, 7)
+    .map(([k, v]) => `<span class="${v >= 0 ? 'pos' : 'neg'}">${esc(k)} ${v >= 0 ? '+' : ''}${v.toFixed(1)}</span>`).join('') : '';
+  return `<div class="details"><div>${bits}</div>${parts ? `<div class="parts">${parts}</div>` : ''}</div>`;
 }
 
-function info(p) {
-  const f = (p.flags || []).map(x => `<span class="flag">${esc(x)}</span>`).join('');
-  const t = [
-    p.pick && p.tie ? `<span class="tag kept">#${p.rank}${esc(p.tie)}</span>` : '',
-    p.close_call ? `<span class="tag cc">close call</span>` : '',
-    `<span class="tag">${esc(p.genre)}</span>`,
-    p.taste != null ? `<span class="tag">taste top ${Math.max(1, Math.round(p.taste))}%</span>` : '',
-    p.n_scene > 1 ? `<span class="tag">${p.n_scene} frames</span>` : '',
-    p.n_main >= 3 ? `<span class="tag">${p.n_main} faces</span>` : '',
-    p.smile != null && p.smile >= 0.45 ? `<span class="tag">smile ${Math.round(p.smile * 100)}%</span>` : '',
-    `<span class="tag">score ${(p.final ?? 0).toFixed(1)}</span>`
-  ].filter(Boolean).join('');
-  const st = p.stars ?? p.rating ?? 0;
-  return `<div class="stars">${stars(st)}</div>${f}${t}` +
-    (p.caption ? `<div class="cap">${esc(p.caption)}</div>` : '') +
-    partsHtml(p) + `<div class="dim">${esc(p.path.split(/[\\/]/).pop())}</div>`;
+function cardMeta(p, hero, keptN) {
+  const st = photoStars(p);
+  const rankStr = hero.pick ? `<span class="rank">#${hero.rank}${esc(hero.tie || '')}</span>` : '';
+  const multi = keptN > 1 ? `<span class="badge kept">${keptN} kept</span>` : '';
+  const cc = p.close_call ? `<span class="badge cc">close call</span>` : '';
+  const flags = (p.flags || []).map(x => `<span class="badge flag">${esc(x)}</span>`).join('');
+  return `<div class="row1">${rankStr}<span class="fname" title="${esc(fname(p))}">${esc(fname(p))}</span>` +
+    (st ? `<span class="stars">${starGlyphs(st)}</span>` : '') + `${multi}${cc}${flags}</div>` +
+    (p.caption ? `<div class="cap">${esc(p.caption)}</div>` : '') + detailsHtml(p);
+}
+
+function quickActions(v, fr, ai) {
+  const st = photoStars(v), kept = isKept(v), rej = isRej(v);
+  const showHero = ai > 0 || !kept;
+  return `<div class="qa">` +
+    `<button data-act="star" data-id="${v.id}" class="${st >= 5 ? 'starred' : ''}" title="Toggle 5★ star (5)">★</button>` +
+    `<button data-act="keep" data-id="${v.id}" class="${kept ? 'kept-on' : ''}" title="${kept ? 'Drop from picks (K)' : 'Add to picks (K)'}">${kept ? 'Kept' : 'Keep'}</button>` +
+    (showHero ? `<button data-act="hero" data-id="${v.id}" title="Set this frame as the scene pick (H)">Set pick</button>` : '') +
+    (fr.length > 1 ? `<button data-act="cmp" data-id="${v.id}" title="Compare burst side by side (C)">Compare</button>` : '') +
+    `<button data-act="rej" data-id="${v.id}" class="rej-btn ${rej ? 'is-rej' : ''}" title="Reject (X)">✕</button>` +
+    `</div>`;
 }
 
 function preloadNeighbors() {
@@ -204,27 +381,38 @@ function render() {
     const fr = frames(sc);
     return {hero: fr[0], fr, keptN: fr.filter(isKept).length,
             hasCC: fr.some(p => p.close_call), hasFlag: fr.some(p => (p.flags || []).length > 0),
-            isGroup: fr.some(p => (p.n_main || 0) >= 3)};
+            isGroup: fr.some(p => (p.n_main || 0) >= 3),
+            isStarred: fr.some(p => photoStars(p) >= 1)};
   });
   const vCounts = {
     all: sceneMeta.length,
     cc: sceneMeta.filter(m => m.hasCC).length,
     flagged: sceneMeta.filter(m => m.hasFlag).length,
+    starred: sceneMeta.filter(m => m.isStarred).length,
     groups: sceneMeta.filter(m => m.isGroup).length,
     multi: sceneMeta.filter(m => m.keptN > 1).length,
   };
-  const vLabels = [['all','All'],['cc','Close calls'],['flagged','Flagged'],['groups','Groups (3+)'],['multi','Multi-kept']];
-  $('views').innerHTML = vLabels.map(([k, l]) =>
-    `<button class="${view === k ? 'on' : ''}" data-v="${k}">${l} (${vCounts[k]})</button>`).join('');
+  if (view !== 'all' && vCounts[view] === 0) view = 'all';
+  const vLabels = [['all','All'],['cc','Close calls'],['flagged','Flagged'],['starred','Starred'],['groups','Groups'],['multi','2+ kept']];
+  $('views').innerHTML = vLabels
+    .filter(([k]) => k === 'all' || vCounts[k] > 0)
+    .map(([k, l]) => `<button class="${view === k ? 'on' : ''}" data-v="${k}">${l} <span class="num muted">${vCounts[k]}</span></button>`).join('');
 
   const gCounts = {};
   sceneMeta.forEach(m => gCounts[m.hero.genre] = (gCounts[m.hero.genre] || 0) + 1);
-  $('chips').innerHTML = ['all', ...Object.keys(gCounts).sort()].map(g =>
-    `<button class="${g === genre ? 'on' : ''}" data-g="${g}">${g} ${g === 'all' ? sceneMeta.length : gCounts[g]}</button>`).join('');
+  const gKeys = Object.keys(gCounts).sort();
+  if (gKeys.length > 1) {
+    $('chips').style.display = 'flex';
+    $('chips').innerHTML = ['all', ...gKeys].map(g =>
+      `<button class="${g === genre ? 'on' : ''}" data-g="${g}">${esc(g)} <span class="num">${g === 'all' ? sceneMeta.length : gCounts[g]}</span></button>`).join('');
+  } else {
+    $('chips').style.display = 'none';
+  }
 
   let show = sceneMeta.filter(m => genre === 'all' || m.hero.genre === genre);
   if (view === 'cc') show = show.filter(m => m.hasCC);
   else if (view === 'flagged') show = show.filter(m => m.hasFlag);
+  else if (view === 'starred') show = show.filter(m => m.isStarred);
   else if (view === 'groups') show = show.filter(m => m.isGroup);
   else if (view === 'multi') show = show.filter(m => m.keptN > 1);
 
@@ -250,25 +438,47 @@ function render() {
       if (willKeep && m.keptN === 0) prevCls = 'prev-add';
       else if (!willKeep && m.keptN > 0) prevCls = 'prev-drop';
     }
-    const rBadge = h.pick ? `<b>#${h.rank}${h.tie || ''}</b> ` : '';
-    const multiBadge = m.keptN > 1 ? `<span class="tag kept">${m.keptN} kept</span>` : '';
     return `<div class="c ${k === cur ? 'f' : ''} ${isRej(v) ? 'rej' : ''} ${prevCls}" data-k="${k}">
-      <img loading="lazy" src="/thumb/${v.id}">
+      <div class="thumb-wrap">
+        <img loading="lazy" src="/thumb/${v.id}" alt="${esc(v.caption || fname(v))}">
+        ${quickActions(v, fr, ai)}
+      </div>
       ${fr.length > 1 ? `<div class="alts">${fr.map((p, idx) =>
-        `<img loading="lazy" class="${isKept(p) ? (p.tie && p.tie !== 'a' ? 'kept' : 'hero') : ''} ${idx === ai ? 'view' : ''}" src="/thumb/${p.id}" data-a="${p.id}" title="${p.pick ? '#' + p.rank + (p.tie||'') : 'alt'} (${(p.final??0).toFixed(1)})">`
+        `<img loading="lazy" class="${isKept(p) ? (p.tie && p.tie !== 'a' ? 'kept' : 'hero') : ''} ${idx === ai ? 'view' : ''}" src="/thumb/${p.id}" data-a="${p.id}" title="Click to preview · double-click to set pick">`
       ).join('')}</div>` : ''}
-      <div class="meta">${rBadge}${multiBadge}${info(v)}</div></div>`;
+      <div class="meta">${cardMeta(v, h, m.keptN)}</div></div>`;
   };
-  $('picks').innerHTML = picks.map((m, k) => card(m, k)).join('');
-  $('misses').innerHTML = misses.map((m, k) => card(m, k + picks.length)).join('');
+
+  if (!picks.length && !misses.length) {
+    $('picks').innerHTML = `<div class="empty" style="grid-column:1/-1">No scenes match this filter.<br><button id="resetFilters">Show all scenes</button></div>`;
+    $('misses').innerHTML = '';
+    $('missesHead').style.display = 'none';
+  } else {
+    $('picks').innerHTML = picks.length
+      ? picks.map((m, k) => card(m, k)).join('')
+      : '<div class="empty" style="grid-column:1/-1">No picks in this filter.</div>';
+    $('missesHead').style.display = misses.length ? 'flex' : 'none';
+    $('misses').innerHTML = misses.map((m, k) => card(m, k + picks.length)).join('');
+  }
+
   const totalKept = S.photos.filter(isKept).length;
+  const totalStarred = S.photos.filter(p => photoStars(p) >= 1).length;
+  const totalRej = S.photos.filter(isRej).length;
   $('title').textContent = `${totalKept} picks`;
-  $('pickCount').textContent = `(${picks.length} scenes shown)`;
-  $('sub').textContent = `${S.n_total} photos → ${S.n_scenes} scenes · ${S.folder}`;
+  $('pickCount').textContent = `(${picks.length} scenes)`;
+  const counts = [`${S.n_total} photos`, `${S.n_scenes} scenes`];
+  if (totalStarred) counts.push(`${totalStarred} starred`);
+  if (totalRej) counts.push(`${totalRej} rejected`);
+  const folderName = (S.folder || '').split(/[\\/]/).filter(Boolean).pop() || S.folder || '';
+  if (folderName) counts.push(folderName);
+  $('sub').textContent = counts.join(' · ');
+  $('sub').title = S.folder || '';
   $('btnParts').classList.toggle('on', showParts);
   $('btnUndo').disabled = undoStack.length === 0;
+  $('btnUndo').textContent = undoStack.length ? `Undo (${undoStack.length})` : 'Undo';
+
   if (S.has_cache) {
-    $('reselectBar').style.display = 'flex';
+    $('btnTune').style.display = 'inline-block';
     if (!rsInitialized) {
       const keptScenes = sceneMeta.filter(m => m.keptN > 0).length;
       $('rsTopk').value = String(keptScenes || 50);
@@ -286,13 +496,14 @@ function viewed() {
 }
 
 function applyLoupe(imgEl, photo) {
+  imgEl.classList.toggle('zoomed', loupe);
   if (!loupe) { imgEl.style.transform = ''; imgEl.style.transformOrigin = '50% 50%'; return; }
   let ox = 50, oy = 50;
   if (loupePt) { ox = loupePt[0]; oy = loupePt[1]; }
   else if (photo.face_box_norm) {
     const [x, y, w, h] = photo.face_box_norm;
     ox = Math.max(5, Math.min(95, (x + w * 0.5) * 100));
-    oy = Math.max(5, Math.min(95, (y + h * 0.35) * 100)); // upper face = eyes!
+    oy = Math.max(5, Math.min(95, (y + h * 0.35) * 100));
   }
   imgEl.style.transformOrigin = `${ox}% ${oy}%`;
   imgEl.style.transform = 'scale(2.8)';
@@ -301,15 +512,27 @@ function applyLoupe(imgEl, photo) {
 function lightbox() {
   const v = viewed(); if (!v) return;
   const img = $('lbimg'); img.src = '/full/' + v.id; applyLoupe(img, v);
-  const fr = frames(v.scene);
-  $('lbmeta').innerHTML = (fr.length > 1 ? `<span class="dim">frame ${(alt[v.scene] || 0) + 1}/${fr.length}${isKept(v) ? ' (kept)' : ''}</span> ` : '') + info(v);
+  const fr = frames(v.scene), st = photoStars(v), kept = isKept(v), rej = isRej(v);
+  const frameTag = fr.length > 1 ? `<span class="muted num">Frame ${(alt[v.scene] || 0) + 1}/${fr.length}</span> · ` : '';
+  $('lbmeta').innerHTML = `${frameTag}<span class="muted">${esc(fname(v))}</span>` +
+    (v.flags?.length ? ' ' + v.flags.map(x => `<span class="badge flag">${esc(x)}</span>`).join(' ') : '') +
+    (v.caption ? `<div class="cap">${esc(v.caption)}</div>` : '') + detailsHtml(v);
+  $('lbStars').innerHTML = [1,2,3,4,5].map(n =>
+    `<button data-star="${n}" class="${st >= n ? 'lit' : ''}" title="${n} star${n>1?'s':''} (${n})">★</button>`).join('');
+  $('lbKeep').textContent = kept ? 'Kept (K)' : 'Keep (K)';
+  $('lbKeep').title = kept ? 'Drop from picks (K)' : 'Add to picks (K)';
+  $('lbKeep').classList.toggle('on', kept);
+  $('lbRej').classList.toggle('on', rej);
+  $('lbCmp').style.display = fr.length > 1 ? 'inline-block' : 'none';
+  $('lbHero').style.display = ((alt[v.scene] || 0) > 0 || !kept) ? 'inline-block' : 'none';
   $('lbLoupe').classList.toggle('on', loupe);
+  $('lbAuto').classList.toggle('on', autoAdvance);
 }
 
 function openCompare() {
   const v = viewed(); if (!v) return;
   const fr = frames(v.scene);
-  if (fr.length < 2) { toast('Single-frame scene (nothing to compare)'); return; }
+  if (fr.length < 2) { toast('Single-frame scene'); return; }
   if ((alt[v.scene] || 0) === 0) alt[v.scene] = 1;
   $('lb').classList.remove('on');
   $('cmpModal').classList.add('on');
@@ -329,9 +552,16 @@ function renderCompare() {
   $('cmpR').classList.toggle('sel', cmpSide === 1);
   $('cmpImgL').src = '/full/' + left.id; applyLoupe($('cmpImgL'), left);
   $('cmpImgR').src = '/full/' + right.id; applyLoupe($('cmpImgR'), right);
-  $('cmpMetaL').innerHTML = `<b>Frame 1/${fr.length} ${isKept(left) ? '(#' + left.rank + (left.tie||'') + ')' : ''}</b>` + info(left);
-  $('cmpMetaR').innerHTML = `<b>Frame ${rIdx + 1}/${fr.length} ${isKept(right) ? '(#' + right.rank + (right.tie||'') + ')' : '(alt)'}</b>` + info(right);
+  const paneInfo = (p, idx) =>
+    `<b class="num" style="color:var(--hi)">Frame ${idx + 1}/${fr.length}</b> ${isKept(p) ? '<span class="badge kept">pick</span> ' : ''}` +
+    (p.flags || []).map(x => `<span class="badge flag">${esc(x)}</span>`).join(' ') +
+    `<span class="muted"> · ${esc(fname(p))}</span>` +
+    (showParts ? ` <span class="num">(${(p.final ?? 0).toFixed(1)})</span>` : '');
+  $('cmpMetaL').innerHTML = paneInfo(left, 0);
+  $('cmpMetaR').innerHTML = paneInfo(right, rIdx);
+  $('cmpNextR').style.display = fr.length > 2 ? 'inline-block' : 'none';
   $('cmpLoupe').classList.toggle('on', loupe);
+  $('cmpAuto').classList.toggle('on', autoAdvance);
 }
 
 function activePhoto() {
@@ -341,6 +571,13 @@ function activePhoto() {
     return cmpSide === 0 ? fr[0] : fr[Math.max(1, Math.min(alt[h.scene] || 1, fr.length - 1))];
   }
   return viewed();
+}
+
+function maybeAdvance() {
+  if (!autoAdvance) return;
+  if (($('lb').classList.contains('on') || $('cmpModal').classList.contains('on')) && cur + 1 < cards.length) {
+    focusCard(cur + 1);
+  }
 }
 
 function pushUndo(scene) {
@@ -370,10 +607,10 @@ function enqueue(url, body, opts={}) {
       }
       setSync(!!data.syncing || inFlight > 1);
     } catch (e) {
+      setSync('err');
       toast(e.message === '400' || e.message === '409'
         ? `Request rejected (${e.message})`
-        : 'Not saved: run  uv run picker.py --review <folder>', true);
-      if (inFlight <= 1) setSync(false);
+        : 'Not saved — reopen with  uv run picker.py --review <folder>', true);
     } finally {
       inFlight = Math.max(0, inFlight - 1);
       if (opts.onDone) opts.onDone();
@@ -385,21 +622,20 @@ function doRate(p, st) {
   if (reselecting) return;
   pushUndo(p.scene);
   enqueue('/api/rate', {id: p.id, stars: st});
+  if (st !== 0) maybeAdvance();
 }
-
 function doHero(p) {
   if (reselecting) return;
   pushUndo(p.scene);
   alt[p.scene] = 0;
   enqueue('/api/hero', {id: p.id});
+  maybeAdvance();
 }
-
 function doKeep(p) {
   if (reselecting) return;
   pushUndo(p.scene);
   enqueue('/api/keep', {id: p.id, keep: !isKept(S.photos[p.id])});
 }
-
 function doUndo() {
   if (reselecting) return;
   const patch = undoStack.pop();
@@ -428,14 +664,13 @@ function updateCardAlt() {
   const el = document.querySelector(`.c[data-k="${cur}"]`);
   if (el) {
     el.classList.toggle('rej', isRej(v));
-    const img = el.querySelector(':scope > img');
+    const img = el.querySelector('.thumb-wrap > img');
     if (img) img.src = '/thumb/' + v.id;
+    const qa = el.querySelector('.qa');
+    if (qa) qa.outerHTML = quickActions(v, fr, ai);
     el.querySelectorAll('.alts img').forEach((im, idx) => im.classList.toggle('view', idx === ai));
-    const keptN = fr.filter(isKept).length;
-    const rBadge = h.pick ? `<b>#${h.rank}${h.tie || ''}</b> ` : '';
-    const multiBadge = keptN > 1 ? `<span class="tag kept">${keptN} kept</span>` : '';
     const meta = el.querySelector('.meta');
-    if (meta) meta.innerHTML = `${rBadge}${multiBadge}${info(v)}`;
+    if (meta) meta.innerHTML = cardMeta(v, h, fr.filter(isKept).length);
   }
   if ($('lb').classList.contains('on')) lightbox();
   if ($('cmpModal').classList.contains('on')) renderCompare();
@@ -451,7 +686,7 @@ function schedulePreview() {
         body: JSON.stringify({topk: $('rsTopk').value.trim() || null, diversity: +$('rsDiv').value, burst_ties: $('rsTies').checked, apply: false})});
       if (seq !== previewSeq) return;
       if (!r.ok) {
-        previewSet = null; $('rsInfo').textContent = 'Invalid Top K / % value';
+        previewSet = null; $('rsInfo').textContent = 'Enter a number or %';
         $('rsApply').style.display = 'none'; $('rsReset').style.display = 'none';
         return render();
       }
@@ -465,46 +700,109 @@ function schedulePreview() {
   }, 140);
 }
 
+async function runExport(count, size) {
+  $('exportPop').classList.remove('on');
+  if (!Number.isFinite(count) || count < 1 || !Number.isFinite(size) || size < 0) return toast('Enter valid numbers', true);
+  toast('Exporting…');
+  try {
+    const r = await fetch('/api/export-subset', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({count: Math.round(count), size: Math.round(size)})});
+    if (!r.ok) throw new Error(r.status);
+    const d = await r.json();
+    toast(`Exported ${d.count} photos → ${d.dir}`);
+  } catch { toast('Export failed', true); }
+}
+
+$('btnTune').addEventListener('click', () => {
+  const on = $('reselectBar').classList.toggle('on');
+  $('btnTune').classList.toggle('on', on);
+});
 $('rsTopk').addEventListener('input', schedulePreview);
 $('rsDiv').addEventListener('input', schedulePreview);
 $('rsTies').addEventListener('change', schedulePreview);
-$('rsReset').addEventListener('click', () => { previewSeq++; previewSet = null; $('rsInfo').textContent = ''; $('rsApply').style.display = 'none'; $('rsReset').style.display = 'none'; render(); });
+$('rsReset').addEventListener('click', () => {
+  previewSeq++; previewSet = null; $('rsInfo').textContent = '';
+  $('rsApply').style.display = 'none'; $('rsReset').style.display = 'none'; render();
+});
 $('rsApply').addEventListener('click', () => {
-  previewSeq++; previewSet = null; $('rsInfo').textContent = ''; $('rsApply').style.display = 'none'; $('rsReset').style.display = 'none';
-  undoStack = []; // pre-reselect undo patches no longer apply to the new selection
-  reselecting = true;
-  enqueue('/api/reselect', {topk: $('rsTopk').value.trim() || null, diversity: +$('rsDiv').value, burst_ties: $('rsTies').checked, apply: true}, {
-    onDone: () => { reselecting = false; }
-  });
-  toast('Applied new selection (syncing folder in background)');
+  previewSeq++; previewSet = null; $('rsInfo').textContent = '';
+  $('rsApply').style.display = 'none'; $('rsReset').style.display = 'none';
+  undoStack = []; reselecting = true;
+  enqueue('/api/reselect', {topk: $('rsTopk').value.trim() || null, diversity: +$('rsDiv').value, burst_ties: $('rsTies').checked, apply: true},
+    {onDone: () => { reselecting = false; }});
+  toast('Applied selection (syncing folder)');
 });
 
 $('sortMode').addEventListener('change', e => { sortMode = e.target.value; render(); });
 $('btnParts').addEventListener('click', () => { showParts = !showParts; render(); });
 $('btnUndo').addEventListener('click', doUndo);
-$('btnSub').addEventListener('click', async () => {
-  const n = prompt('How many top picks to export?', '25'); if (!n) return;
-  const sz = prompt('Long-edge px? (2160 for Instagram/phone, 0 for full size)', '2160'); if (sz === null) return;
-  const cnt = Number(n), px = Number(sz);
-  if (!Number.isFinite(cnt) || cnt < 1 || !Number.isFinite(px) || px < 0) return toast('Enter valid numbers', true);
-  toast('Exporting subset…');
-  try {
-    const r = await fetch('/api/export-subset', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({count: Math.round(cnt), size: Math.round(px)})});
-    if (!r.ok) throw new Error(r.status);
-    const d = await r.json();
-    toast(`Exported ${d.count} photos → ${d.dir}`);
-  } catch { toast('Export failed (check kept picks / values)', true); }
-});
+$('btnHelp').addEventListener('click', () => $('helpModal').classList.toggle('on'));
+$('helpClose').addEventListener('click', () => $('helpModal').classList.remove('on'));
+$('helpModal').addEventListener('click', e => { if (e.target === $('helpModal')) $('helpModal').classList.remove('on'); });
 
+$('btnExport').addEventListener('click', e => { e.stopPropagation(); $('exportPop').classList.toggle('on'); });
+$('exportPop').addEventListener('click', e => {
+  e.stopPropagation();
+  const btn = e.target.closest('[data-ex]');
+  if (btn) {
+    const [cStr, sStr] = btn.dataset.ex.split(',');
+    const cnt = cStr === 'all' ? Math.max(1, S.photos.filter(isKept).length) : Number(cStr);
+    runExport(cnt, Number(sStr));
+  }
+});
+$('exGo').addEventListener('click', () => runExport(Number($('exCount').value), Number($('exSize').value)));
+
+$('lbPrev').addEventListener('click', e => { e.stopPropagation(); focusCard(cur - 1); });
+$('lbNext').addEventListener('click', e => { e.stopPropagation(); focusCard(cur + 1); });
+$('lbStars').addEventListener('click', e => {
+  const btn = e.target.closest('[data-star]'); if (!btn) return;
+  const n = Number(btn.dataset.star); if (!n) return;
+  const p = activePhoto(); if (p) doRate(p, photoStars(p) === n ? 0 : n);
+});
 $('lbLoupe').addEventListener('click', () => { loupe = !loupe; loupePt = null; lightbox(); });
 $('lbCmp').addEventListener('click', openCompare);
 $('lbHero').addEventListener('click', () => { const p = activePhoto(); if (p) doHero(p); });
 $('lbKeep').addEventListener('click', () => { const p = activePhoto(); if (p) doKeep(p); });
+$('lbRej').addEventListener('click', () => { const p = activePhoto(); if (p) doRate(p, isRej(p) ? 0 : -1); });
+$('lbAuto').addEventListener('click', () => { autoAdvance = !autoAdvance; lightbox(); });
 $('lbClose').addEventListener('click', () => $('lb').classList.remove('on'));
+
 $('cmpLoupe').addEventListener('click', () => { loupe = !loupe; loupePt = null; renderCompare(); });
+$('cmpAuto').addEventListener('click', () => { autoAdvance = !autoAdvance; renderCompare(); });
 $('cmpClose').addEventListener('click', () => $('cmpModal').classList.remove('on'));
-$('cmpL').addEventListener('click', e => { cmpSide = 0; if (loupe && e.target.tagName === 'IMG') { const r = e.target.getBoundingClientRect(); loupePt = [(e.clientX - r.left)/r.width*100, (e.clientY - r.top)/r.height*100]; } renderCompare(); });
-$('cmpR').addEventListener('click', e => { cmpSide = 1; if (loupe && e.target.tagName === 'IMG') { const r = e.target.getBoundingClientRect(); loupePt = [(e.clientX - r.left)/r.width*100, (e.clientY - r.top)/r.height*100]; } renderCompare(); });
+$('cmpPickL').addEventListener('click', e => {
+  e.stopPropagation(); const h = cards[cur]; if (!h) return;
+  doHero(frames(h.scene)[0]);
+});
+$('cmpPickR').addEventListener('click', e => {
+  e.stopPropagation(); const h = cards[cur]; if (!h) return;
+  const fr = frames(h.scene); doHero(fr[Math.max(1, Math.min(alt[h.scene] || 1, fr.length - 1))]);
+});
+$('cmpNextR').addEventListener('click', e => {
+  e.stopPropagation(); const h = cards[cur]; if (!h) return;
+  const n = frames(h.scene).length; if (n > 1) { alt[h.scene] = 1 + ((Math.max(1, alt[h.scene] || 1)) % (n - 1)); renderCompare(); }
+});
+$('cmpBoth').addEventListener('click', () => {
+  const h = cards[cur]; if (!h) return;
+  const fr = frames(h.scene), right = fr[Math.max(1, Math.min(alt[h.scene] || 1, fr.length - 1))];
+  if (!isKept(right)) doKeep(right); else toast('Both frames already kept');
+});
+$('cmpL').addEventListener('click', e => {
+  cmpSide = 0;
+  if (e.target.tagName === 'IMG') {
+    const r = e.target.getBoundingClientRect();
+    loupe = !loupe; loupePt = loupe ? [(e.clientX - r.left)/r.width*100, (e.clientY - r.top)/r.height*100] : null;
+  }
+  renderCompare();
+});
+$('cmpR').addEventListener('click', e => {
+  cmpSide = 1;
+  if (e.target.tagName === 'IMG') {
+    const r = e.target.getBoundingClientRect();
+    loupe = !loupe; loupePt = loupe ? [(e.clientX - r.left)/r.width*100, (e.clientY - r.top)/r.height*100] : null;
+  }
+  renderCompare();
+});
 $('lbimg').addEventListener('click', e => {
   e.stopPropagation();
   const r = e.target.getBoundingClientRect();
@@ -514,10 +812,33 @@ $('lbimg').addEventListener('click', e => {
 });
 $('lb').addEventListener('click', e => { if (e.target === $('lb')) $('lb').classList.remove('on'); });
 
+document.addEventListener('dblclick', e => {
+  const a = e.target.dataset.a;
+  if (a != null) { doHero(S.photos[+a]); toast('Switched scene pick'); }
+});
+
 document.addEventListener('click', e => {
-  if (e.target.tagName === 'BUTTON') e.target.blur(); // prevent Space/Enter re-activating toolbar buttons
-  const v = e.target.dataset.v; if (v) { view = v; cur = 0; curScene = null; return render(); }
-  const g = e.target.dataset.g; if (g) { genre = g; cur = 0; curScene = null; return render(); }
+  if (!$('exportPop').contains(e.target) && !e.target.closest('#btnExport')) $('exportPop').classList.remove('on');
+  const btn = e.target.closest('button');
+  if (btn) btn.blur();
+  if (e.target.closest('#resetFilters')) { view = 'all'; genre = 'all'; cur = 0; curScene = null; return render(); }
+  const vBtn = e.target.closest('[data-v]'); if (vBtn) { view = vBtn.dataset.v; cur = 0; curScene = null; return render(); }
+  const gBtn = e.target.closest('[data-g]'); if (gBtn) { genre = gBtn.dataset.g; cur = 0; curScene = null; return render(); }
+
+  const actBtn = e.target.closest('[data-act]');
+  if (actBtn) {
+    e.stopPropagation();
+    const act = actBtn.dataset.act;
+    const p = S.photos[+actBtn.dataset.id]; if (!p) return;
+    const c = actBtn.closest('.c'); if (c) focusCard(+c.dataset.k, false);
+    if (act === 'star') return doRate(p, photoStars(p) >= 5 ? 0 : 5);
+    if (act === 'keep') return doKeep(p);
+    if (act === 'hero') return doHero(p);
+    if (act === 'rej') return doRate(p, isRej(p) ? 0 : -1);
+    if (act === 'cmp') return openCompare();
+    return;
+  }
+
   const c = e.target.closest('.c'); if (!c) return;
   focusCard(+c.dataset.k, false);
   const a = e.target.dataset.a;
@@ -533,7 +854,14 @@ document.addEventListener('click', e => {
 document.addEventListener('keydown', e => {
   if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); return doUndo(); }
-  if (e.ctrlKey || e.metaKey || e.altKey) return; // never hijack browser Ctrl+C/X/K/I shortcuts
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === '?') { e.preventDefault(); return $('helpModal').classList.toggle('on'); }
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    $('lb').classList.remove('on'); $('cmpModal').classList.remove('on');
+    $('helpModal').classList.remove('on'); $('exportPop').classList.remove('on');
+    loupe = false; return;
+  }
   const v = activePhoto(); if (!v) return;
   const k = e.key.toLowerCase(), fr = frames(v.scene), n = fr.length;
   const inCmp = $('cmpModal').classList.contains('on');
@@ -541,13 +869,13 @@ document.addEventListener('keydown', e => {
   if (k === 'arrowleft') { e.preventDefault(); return focusCard(cur - 1); }
   if (k === 'arrowdown') {
     e.preventDefault();
-    if (inCmp && n > 1) alt[v.scene] = 1 + ((Math.max(1, alt[v.scene] || 1) - 1 + 1) % (n - 1));
+    if (inCmp && n > 1) alt[v.scene] = 1 + ((Math.max(1, alt[v.scene] || 1)) % (n - 1));
     else alt[v.scene] = ((alt[v.scene] || 0) + 1) % n;
     return updateCardAlt();
   }
   if (k === 'arrowup') {
     e.preventDefault();
-    if (inCmp && n > 1) alt[v.scene] = 1 + ((Math.max(1, alt[v.scene] || 1) - 1 - 1 + (n - 1)) % (n - 1));
+    if (inCmp && n > 1) alt[v.scene] = 1 + ((Math.max(1, alt[v.scene] || 1) - 2 + (n - 1)) % (n - 1));
     else alt[v.scene] = ((alt[v.scene] || 0) - 1 + n) % n;
     return updateCardAlt();
   }
@@ -558,14 +886,16 @@ document.addEventListener('keydown', e => {
     if ($('lb').classList.contains('on')) { lightbox(); preloadNeighbors(); }
     return;
   }
-  if (k === 'escape') {
-    e.preventDefault();
-    $('lb').classList.remove('on'); $('cmpModal').classList.remove('on'); loupe = false;
-    return;
-  }
   if (k === 'c') { e.preventDefault(); if (inCmp) $('cmpModal').classList.remove('on'); else openCompare(); return; }
   if (k === 'z') {
     e.preventDefault(); loupe = !loupe; loupePt = null;
+    if ($('lb').classList.contains('on')) lightbox();
+    if (inCmp) renderCompare();
+    return;
+  }
+  if (k === 'a') {
+    e.preventDefault(); autoAdvance = !autoAdvance;
+    toast(autoAdvance ? 'Auto-next on' : 'Auto-next off');
     if ($('lb').classList.contains('on')) lightbox();
     if (inCmp) renderCompare();
     return;
@@ -574,7 +904,7 @@ document.addEventListener('keydown', e => {
   if (k === 'u') return doUndo();
   if (k === 'h') return doHero(v);
   if (k === 'k') return doKeep(v);
-  if (k === 'x') return doRate(v, v.stars === -1 ? 0 : -1);
+  if (k === 'x') return doRate(v, isRej(v) ? 0 : -1);
   if ('012345'.includes(k) && k.length === 1) return doRate(v, +k);
 });
 
@@ -584,5 +914,6 @@ fetch('/api/state').then(r => r.json()).then(s => {
   if (s.diversity != null) { $('rsDiv').value = s.diversity; $('rsDivVal').textContent = (+s.diversity).toFixed(1); }
   if (s.burst_ties) $('rsTies').checked = true;
   render();
-}).catch(() => document.body.innerHTML = '<p>Open this page with <code>uv run picker.py --review &lt;folder&gt;</code>.</p>');
+}).catch(() => document.body.innerHTML = '<div style="padding:32px;color:#8f9aa8">Open this page with <code style="color:#fff">uv run picker.py --review &lt;folder&gt;</code>.</div>');
 </script>
+</html>

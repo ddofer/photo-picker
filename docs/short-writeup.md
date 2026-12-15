@@ -2,9 +2,7 @@
 
 **GitHub "About" line:**
 
-> Local photo culler for NVIDIA GPUs. Groups bursts, drops blur and blinks, ranks with aesthetic models, a
-> local VLM and a taste model trained on your own stars, then picks a varied set of keepers. Your originals
-> stay put.
+> Local GPU photo culler. Keeps the best frame per burst, drops blur and blinks, and learns your taste.
 
 **Topics:** `photography` `photo-culling` `computer-vision` `vlm` `siglip` `qwen3-vl` `aesthetics` `local-first`
 

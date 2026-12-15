@@ -1,7 +1,7 @@
 [project]
 name = "photo-picker"
 version = "1.0.0"
-description = "Local photo culler: the best frame of each burst, no blinks, a varied set of keepers."
+description = "Local GPU photo culler. Keeps the best frame per burst, drops blur and blinks, and learns your taste."
 requires-python = ">=3.12,<3.13"
 dependencies = [
     # Single headless OpenCV wheel; mediapipe/facexlib GUI/contrib OpenCV deps are excluded below.

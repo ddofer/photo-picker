@@ -164,9 +164,10 @@ RATE_Q = ('You are the photographer culling this shoot. How likely is this frame
           'and share? Weigh the moment, expression, emotion, story, subject, prettiness, light and composition. '
           'Aesthetics and capturing a decisive moment also matter. Rate from 1 (delete) to 5 (a favourite). '
           'Answer with a single digit.')
-CAPTION_Q = ('Write a short caption for sharing this photo: at most 10 words, plain and specific'
-             '. Then a line starting "Keywords:" with '
-             'up to 8 lowercase comma-separated keywords.')
+CAPTION_Q = ('Write a vivid, concrete caption for this photo in at most 10 words: '
+             'name the specific subject, action, lighting or mood—no filler like "at event", '
+             '"poses for a photo", or "a photo of". Then a new line starting "Keywords:" with '
+             'up to 8 specific lowercase comma-separated keywords.')
 
 _download = threading.Lock()
 
@@ -2164,6 +2165,26 @@ def exiftool(files_tags, originals=False):
         if tags:
             args += ['-wm', 'cg', *tags, path, '-execute']
     run_exiftool(args, originals)
+
+
+def exif_locations(files_locs, originals=True):
+    """Write City / Country / Sub-location into empty XMP+IPTC fields only (create-only -wm cg).
+    files_locs: [(path, city, country, sublocation)]. Never overwrites existing location or GPS tags;
+    skips RAW files when originals=True and preserves file dates (-P)."""
+    if originals:
+        files_locs = [t for t in files_locs if not is_raw(t[0])]
+    args = []
+    for path, city, country, subloc in files_locs:
+        tags = []
+        if city:
+            tags += [f'-XMP-photoshop:City={city}', f'-IPTC:City={city}']
+        if country:
+            tags += [f'-XMP-photoshop:Country={country}', f'-IPTC:Country-PrimaryLocationName={country}']
+        if subloc:
+            tags += [f'-XMP-iptcCore:Location={subloc}', f'-IPTC:Sub-location={subloc}']
+        if tags:
+            args += ['-wm', 'cg', '-IPTC:CodedCharacterSet=UTF8', *tags, path, '-execute']
+    return run_exiftool(args, originals)
 
 
 def exif_rating(path, stars, prev):

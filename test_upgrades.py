@@ -513,6 +513,31 @@ class TestUpgrades(unittest.TestCase):
         self.assertTrue(T.answers_fit(saved, 'gguf:test'))
         self.assertFalse(T.answers_fit(saved, 'other:model'))
 
+    def test_exif_locations_create_only(self):
+        # Verify exif_locations builds create-only (-wm cg) args and skips RAWs
+        seen = []
+        real_run = P.run_exiftool
+        try:
+            P.run_exiftool = lambda args, originals=False: (seen.append((list(args), originals)), True)[1]
+            ok = P.exif_locations([
+                ('a.jpg', 'Kyoto', 'Japan', 'Gion'),
+                ('b.arw', 'Tokyo', 'Japan', ''),
+                ('c.jpg', '', '', ''),
+            ], originals=True)
+            self.assertTrue(ok)
+            self.assertEqual(len(seen), 1)
+            args, orig = seen[0]
+            self.assertTrue(orig)
+            self.assertIn('-wm', args)
+            self.assertIn('cg', args)
+            self.assertIn('-XMP-photoshop:City=Kyoto', args)
+            self.assertIn('-XMP-photoshop:Country=Japan', args)
+            self.assertIn('-XMP-iptcCore:Location=Gion', args)
+            self.assertNotIn('b.arw', args)
+            self.assertNotIn('c.jpg', args)
+        finally:
+            P.run_exiftool = real_run
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
